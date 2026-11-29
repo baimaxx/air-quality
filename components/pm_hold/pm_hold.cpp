@@ -7,9 +7,9 @@
 namespace esphome::pm_hold {
 
 static const char *const TAG = "pm_hold";
-// INT 一直拉低超过这个时间就认为信号异常（驱动读不到、脚被短路等），
-// 关掉 GPIO 唤醒让浅睡能继续，触摸改由 1 秒兜底轮询接管
-static constexpr uint32_t TOUCH_STUCK_LOW_MS = 2000;
+// INT 一直停在事件电平超过这个时间就认为信号异常（驱动读不到、脚被短路等），
+// 关掉 GPIO 唤醒让浅睡能继续（不做轮询兜底：异常时靠运动唤醒点亮）
+static constexpr uint32_t TOUCH_STUCK_MS = 2000;
 
 void PMHold::setup() {
   esp_err_t err = esp_pm_lock_create(ESP_PM_CPU_FREQ_MAX, 0, "ui_awake", &this->cpu_lock_);
@@ -60,7 +60,7 @@ void PMHold::loop() {
     this->touch_wake_trigger_.trigger();
     return;
   }
-  if (millis() - this->touch_low_since_ > TOUCH_STUCK_LOW_MS) {
+  if (millis() - this->touch_low_since_ > TOUCH_STUCK_MS) {
     ESP_LOGW(TAG, "touch INT stuck at wake level, gpio wake disabled until next sleep");
     this->disarm_touch_wake_();
   }

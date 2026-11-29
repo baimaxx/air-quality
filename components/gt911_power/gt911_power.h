@@ -25,7 +25,7 @@ class GT911Power : public Component, public i2c::I2CDevice {
   void set_reset_pin(GPIOPin *pin) { this->reset_pin_ = pin; }
 
   // 返回 true 表示芯片确认已进入手势模式（空闲时 INT 为低），
-  // false 时上层应回退到普通模式唤醒（INT 低电平 + 0x814E 轮询）
+  // false 时上层应回退到普通模式唤醒（INT 低电平触摸唤醒）
   bool enter_gesture();
   void exit_gesture();
 

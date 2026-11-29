@@ -168,7 +168,7 @@ power_management:
 pm_hold:
   id: pm_hold_cmp
   # 浅睡期间的触摸唤醒：GT911 触摸时 INT(GPIO16) 保持低电平，用 GPIO 电平
-  # 唤醒立即响应，替代 150ms 轮询；1 秒轮询只作兜底（见 touch_check 脚本）。
+  # 唤醒立即响应（熄屏切手势模式后改成双击、高电平，见 gt911_power）。
   # 号码必须与 touchscreen.gt911 的 interrupt_pin 一致
   touch_int_gpio: 16
   on_wake:
@@ -177,7 +177,7 @@ pm_hold:
 # GT911 熄屏省电：熄屏时切到双击手势唤醒（Gesture 模式），比 Normal/Green
 # 省电一个量级；入睡前把"只开双击"的配置写进芯片（幂等，仅首次），
 # 唤醒后 reset 回正常触摸模式。任何一步失败都退回普通触摸唤醒
-# （INT 低电平 + 1 秒轮询 0x814E），功能不丢
+# （INT 低电平唤醒），功能不丢
 gt911_power:
   id: gt911_pm
   int_gpio: 16
@@ -204,8 +204,10 @@ wifi:
   ssid: !secret wifi_ssid
   password: !secret wifi_password
   # 省电大头：射频在两次 AP beacon 之间休眠。默认 NONE 时 WiFi 一直满功率待机，
-  # 实测这一项能省 40~60mA。代价只是下行延迟多 ~100ms，本设备只上报不收命令，无感。
-  power_save_mode: LIGHT
+  # 实测这一项能省 40~60mA。
+  # HIGH（MAX_MODEM）按 listen_interval 多睡几个 beacon 周期，比 LIGHT 再省 1~2mA；
+  # 代价是下行延迟到几百毫秒级，本设备只上报不收命令，无感
+  power_save_mode: HIGH
   # 开机跳过全信道扫描，直连已存 SSID，省掉几秒的搜网高功率
   fast_connect: true
   # 每次掉线记一笔（含被 AP 拒绝后重连成功的情况），存 NVS
@@ -332,6 +334,11 @@ globals:
     type: uint32_t
     restore_value: yes
     initial_value: '0'
+  # 夜间关射频（0:00~6:00）：WiFi 实测约 9mA，是熄屏后剩下最大的一块。
+  # true 表示当前处于夜间关网窗口，用来跳过离线统计/MQTT 推送和恢复网络
+  - id: g_net_night
+    type: bool
+    initial_value: 'false'
   # 心跳：每 5 分钟把当前运行秒数写进 NVS，重启后据此推算上次跑了多久
   - id: g_uptime_mark
     type: uint32_t
@@ -584,11 +591,10 @@ script:
                 id(lcd)->panel_stop();
                 id(pm_hold_cmp)->cpu_sleep();
 
-  # 熄屏期间的触摸检查：主路径是 pm_hold 的 GPIO 电平唤醒（见 pm_hold 配置），
-  # 本脚本由 GPIO 唤醒触发、也由 1 秒轮询兜底调用（INT 长时间停在事件电平
-  # 被保护关闭时仍能点亮）。先读手势寄存器 0x814B（双击休眠唤醒），再读
-  # 普通触摸状态 0x814E 兜底（引脚没进手势模式时）。状态被立即清掉，
-  # 点亮那一下不会顺带触发界面控件。
+  # 熄屏期间的触摸检查：静息时靠 pm_hold 的 GPIO 电平唤醒（见 pm_hold 配置），
+  # 本脚本由 GPIO 唤醒触发（不做定时轮询兜底）。先读手势寄存器 0x814B
+  # （双击休眠唤醒），再读普通触摸状态 0x814E（引脚没进手势模式时）。
+  # 状态被立即清掉，点亮那一下不会顺带触发界面控件。
   - id: touch_check
     mode: single
     then:
@@ -2470,35 +2476,43 @@ interval:
 
   # 熄屏期间每秒兜底读一次 GT911 状态寄存器（0x814E）：主路径是 pm_hold 的
   # GPIO 电平唤醒，这里只防 INT 唤醒失效或卡低保护关闭后摸不亮。
-  - interval: 1s
-    then:
-      - if:
-          condition:
-            lambda: "return id(g_asleep) && !id(g_lowbat);"
-          then:
-            - script.execute: touch_check
+  # 不做定时轮询兜底：熄屏只靠 GPIO 电平唤醒（见 pm_hold / touch_check）
   # 测试分支：每 10 分钟把 esp_pm 的锁状态打到串口，用来确认浅睡没被别的
   # 组件卡住（USB 接电脑时浅睡本身会被禁用，属预期，看锁列表即可）
   - interval: 10min
     then:
       - lambda: esp_pm_dump_locks(stdout);
-  # 每分钟往巴法云推一条传感器数据。
+  # 每 5 分钟：夜间关网调度 + 离线统计 + 往巴法云推一条数据。
   # 巴法云规定 004（传感器）设备的消息格式必须是：
   #   #温度#湿度#开关状态#空气质量#pm2.5#二氧化碳浓度
   # 前面字段不能省，后面可以省，中间可以空但 # 不能少。
   # 注意：往 004 主题发裸数字（比如 "946"）巴法云解析不了，米家同步过去是空设备。
-  # 复位原因和黑匣子只在 mqtt on_connect 发一次（见上），这里不重复发，
-  # 每分钟只保留下面这一条真正变化的数据。
-  - interval: 60s
+  # 复位原因和黑匣子只在 mqtt on_connect 发一次（见上），这里不重复发。
+  - interval: 300s
     then:
-      # 离线分钟统计：开机 2 分钟后，只要没连上就记一分钟
+      # 夜间关射频（0:00~6:00）：WiFi 实测约 9mA，是熄屏后剩的最大一块。
+      # 每 5 分钟对一次表，开机/重启发生在夜里也能自己进窗口（SNTP 没同步前不动）
       - lambda: |-
-          if (millis() > 120000UL && !id(wifi_comp)->is_connected()) {
-            id(g_wifi_off_min) = id(g_wifi_off_min) + 1;
+          auto t = id(sntp_time).now();
+          if (!t.is_valid()) return;
+          bool night = t.hour < 6;
+          if (night && !id(g_net_night)) {
+            id(g_net_night) = true;
+            id(wifi_comp)->disable();
+            ESP_LOGI("wifilog", "night window: wifi off");
+          } else if (!night && id(g_net_night)) {
+            id(g_net_night) = false;
+            id(wifi_comp)->enable();
+            ESP_LOGI("wifilog", "night window: wifi on");
+          }
+      # 离线分钟统计：开机 2 分钟后，只要没连上就记 5 分钟；夜间关网不计
+      - lambda: |-
+          if (!id(g_net_night) && millis() > 120000UL && !id(wifi_comp)->is_connected()) {
+            id(g_wifi_off_min) = id(g_wifi_off_min) + 5;
           }
       - if:
           condition:
-            lambda: 'return id(co2_sensor).has_state();'
+            lambda: 'return id(co2_sensor).has_state() && !id(g_net_night);'
           then:
             - mqtt.publish:
                 topic: esp32air004
