@@ -490,6 +490,8 @@ script:
                   - lambda: |-
                       // 切 GT911 手势模式：双击唤醒，空闲电流比 Normal/Green
                       // 低一个量级；失败自动按普通模式（INT 低电平）唤醒
+                      // 先关触摸中断：切模式时 INT 会跳变，别让驱动收到假触摸
+                      id(pm_hold_cmp)->disable_touch_irq();
                       bool gesture = id(gt911_pm)->enter_gesture();
                       id(pm_hold_cmp)->set_touch_wake_high(gesture);
                       id(lcd)->panel_stop();
@@ -525,6 +527,8 @@ script:
                 id(g_wake_fail) = false;
                 id(g_asleep) = false;
                 id(g_ui_force) = true;
+                // 芯片已回 Normal，恢复触摸驱动的中断（浅睡时被电平唤醒关掉了）
+                id(pm_hold_cmp)->restore_touch_irq();
                 id(lcd)->panel_sleep_out();
                 ESP_LOGI("wakeperf", "panel rebuild+sleep_out %ums", (unsigned) (millis() - t0));
                 char e[16];
@@ -586,6 +590,7 @@ script:
                 id(g_screen_log) = s;
             - lvgl.pause:
             - lambda: |-
+                id(pm_hold_cmp)->disable_touch_irq();
                 bool gesture = id(gt911_pm)->enter_gesture();
                 id(pm_hold_cmp)->set_touch_wake_high(gesture);
                 id(lcd)->panel_stop();
@@ -601,25 +606,33 @@ script:
       - if:
           condition:
             lambda: |-
-              if (!id(g_asleep) || id(g_lowbat)) return false;
-              // Gesture 模式：只开了双击，0x814B 非 0 即视为唤醒手势
-              uint8_t greg[2] = {0x81, 0x4B};
-              uint8_t gesture = 0;
-              if ((int) id(i2c_bus)->write(0x5D, greg, 2) == 0 &&
-                  (int) id(i2c_bus)->read(0x5D, &gesture, 1) == 0 && gesture != 0) {
-                uint8_t gclr[3] = {0x81, 0x4B, 0x00};
-                id(i2c_bus)->write(0x5D, gclr, 3);
-                return true;
+              if (!id(g_asleep)) return false;
+              bool hit = false;
+              if (id(pm_hold_cmp)->get_touch_wake_high()) {
+                // Gesture 模式：0x814B 为手势类型，双击=0xCC（只开了双击）。
+                // 读到就写 0 清掉（手册 7.1），否则 INT 停在事件电平会反复唤醒
+                uint8_t reg[2] = {0x81, 0x4B};
+                uint8_t gesture = 0;
+                if ((int) id(i2c_bus)->write(0x5D, reg, 2) == 0 &&
+                    (int) id(i2c_bus)->read(0x5D, &gesture, 1) == 0 && gesture != 0) {
+                  hit = true;
+                  uint8_t clr[3] = {0x81, 0x4B, 0x00};
+                  id(i2c_bus)->write(0x5D, clr, 3);
+                }
+              } else {
+                // 普通模式：触摸状态寄存器 0x814E bit7 = 有数据；
+                // 读掉并清零，否则 INT 一直停在低电平
+                uint8_t reg[2] = {0x81, 0x4E};
+                uint8_t status = 0;
+                if ((int) id(i2c_bus)->write(0x5D, reg, 2) == 0 &&
+                    (int) id(i2c_bus)->read(0x5D, &status, 1) == 0 && (status & 0x80) != 0) {
+                  hit = true;
+                  uint8_t clr[3] = {0x81, 0x4E, 0x00};
+                  id(i2c_bus)->write(0x5D, clr, 3);
+                }
               }
-              // 普通触摸模式兜底：触摸状态寄存器有数据
-              uint8_t reg[2] = {0x81, 0x4E};
-              uint8_t status = 0;
-              if ((int) id(i2c_bus)->write(0x5D, reg, 2) != 0) return false;
-              if ((int) id(i2c_bus)->read(0x5D, &status, 1) != 0) return false;
-              if ((status & 0x80) == 0) return false;
-              uint8_t clr[3] = {0x81, 0x4E, 0x00};
-              id(i2c_bus)->write(0x5D, clr, 3);
-              return true;
+              // 低电不亮屏，但状态已经读掉，浅睡不会因此反复醒
+              return hit && !id(g_lowbat);
           then:
             - lambda: |-
                 id(g_wake_src) = 1;

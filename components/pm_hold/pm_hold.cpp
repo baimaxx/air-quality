@@ -31,8 +31,14 @@ void PMHold::setup() {
 void PMHold::arm_touch_wake_() {
   if (this->touch_int_gpio_ < 0 || this->touch_wake_armed_)
     return;
+  auto gpio = static_cast<gpio_num_t>(this->touch_int_gpio_);
+  // gpio_wakeup_enable 会把该脚的触发类型改成电平，而 GT911 驱动还在这根脚上
+  // 挂着中断服务：电平一旦持续（手势模式空闲 INT 就是低），ISR 会被无限重入，
+  // 约 300ms 后触发 Interrupt WDT。浅睡唤醒只用 wakeup_enable + 电平类型，
+  // 不依赖 CPU 中断，所以先关掉 CPU 侧中断，唤醒流程结束后再恢复边沿中断
+  gpio_intr_disable(gpio);
   gpio_int_type_t level = this->touch_wake_high_ ? GPIO_INTR_HIGH_LEVEL : GPIO_INTR_LOW_LEVEL;
-  this->touch_wake_armed_ = gpio_wakeup_enable(static_cast<gpio_num_t>(this->touch_int_gpio_), level) == ESP_OK;
+  this->touch_wake_armed_ = gpio_wakeup_enable(gpio, level) == ESP_OK;
   this->touch_wake_fired_ = false;
 }
 
@@ -41,6 +47,22 @@ void PMHold::disarm_touch_wake_() {
     return;
   gpio_wakeup_disable(static_cast<gpio_num_t>(this->touch_int_gpio_));
   this->touch_wake_armed_ = false;
+  // 这里不恢复 CPU 中断：芯片可能还在手势模式/复位过程中，等 restore_touch_irq()
+}
+
+void PMHold::restore_touch_irq() {
+  if (this->touch_int_gpio_ < 0 || this->touch_wake_armed_)
+    return;
+  auto gpio = static_cast<gpio_num_t>(this->touch_int_gpio_);
+  // GT911 驱动按 0x804D 选择下降沿（本板 Active Low）；调用方保证芯片已回 Normal
+  gpio_set_intr_type(gpio, GPIO_INTR_NEGEDGE);
+  gpio_intr_enable(gpio);
+}
+
+void PMHold::disable_touch_irq() {
+  if (this->touch_int_gpio_ < 0 || this->touch_wake_armed_)
+    return;
+  gpio_intr_disable(static_cast<gpio_num_t>(this->touch_int_gpio_));
 }
 
 void PMHold::loop() {

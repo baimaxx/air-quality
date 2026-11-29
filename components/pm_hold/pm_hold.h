@@ -31,10 +31,17 @@ class PMHold : public Component {
   // GT911 正常模式空闲 INT 为高、触摸拉低；Gesture 模式空闲为低、双击拉高。
   // 熄屏前切到手势模式时置 true，否则保持 false
   void set_touch_wake_high(bool high) { this->touch_wake_high_ = high; }
+  bool get_touch_wake_high() const { return this->touch_wake_high_; }
   Trigger<> *get_touch_wake_trigger() { return &this->touch_wake_trigger_; }
 
   void cpu_awake();
   void cpu_sleep();
+  // 唤醒流程把 GT911 恢复成 Normal 模式后调用：恢复触摸驱动的下降沿中断。
+  // 浅睡期间该脚中断是关闭的（电平唤醒会改触发类型，开着会中断风暴）
+  void restore_touch_irq();
+  // 入睡流程一开始就调用：熄屏到真正入睡之间芯片可能切模式触发 INT 边沿，
+  // 关掉 CPU 中断可避免驱动收到"假触摸"
+  void disable_touch_irq();
 
  protected:
   void arm_touch_wake_();

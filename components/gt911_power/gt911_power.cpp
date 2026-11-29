@@ -15,6 +15,7 @@ static const char *const TAG = "gt911_pwr";
 static constexpr uint16_t CONFIG_REG = 0x8047;
 static constexpr size_t CONFIG_LEN = 186;   // 0x8047 ~ 0x8100
 static constexpr size_t CONFIG_SUM_IDX = 184;  // 0x80FF
+static constexpr size_t CONFIG_FRESH_IDX = 185;  // 0x8100
 static constexpr size_t IDX_VERSION = 0;
 static constexpr size_t IDX_GESTURE_CTRL = 0x8074 - CONFIG_REG;  // 双击间隔
 static constexpr size_t IDX_GESTURE_SW1 = 0x8075 - CONFIG_REG;
@@ -25,6 +26,8 @@ static constexpr size_t IDX_MODULE_SW2 = 0x804E - CONFIG_REG;
 static constexpr size_t IDX_REFRESH = 0x8056 - CONFIG_REG;
 
 static constexpr uint8_t GESTURE_SW_DOUBLE_TAP = 0x02;
+// 写命令后等 INT 变低的上限；实测切换有明显滞后，太快判定会误伤
+static constexpr uint32_t GESTURE_CONFIRM_TIMEOUT_MS = 1000;
 
 bool GT911Power::read_reg_(uint16_t reg, uint8_t *data, size_t len) {
   uint8_t addr[2] = {static_cast<uint8_t>(reg >> 8), static_cast<uint8_t>(reg & 0xFF)};
@@ -53,6 +56,9 @@ bool GT911Power::write_config_(uint8_t *buf) {
   for (size_t i = 0; i < CONFIG_SUM_IDX; i++)
     sum += buf[i];
   buf[CONFIG_SUM_IDX] = static_cast<uint8_t>(~sum + 1);
+  // 手册 4.4：改配置区必须同时把 Config_Fresh(0x8100) 置 1，
+  // 否则整次修改无效（芯片不采纳，reset 后又回旧版本）
+  buf[CONFIG_FRESH_IDX] = 1;
 
   uint8_t payload[2 + CONFIG_LEN];
   payload[0] = static_cast<uint8_t>(CONFIG_REG >> 8);
@@ -128,7 +134,6 @@ bool GT911Power::enter_gesture() {
       return false;
     }
     ESP_LOGI(TAG, "gesture config committed (new ver=%u)", (unsigned) check[IDX_VERSION]);
-    this->write_reg_(0x8040, 0x00);
   }
 
   // 命令 8 > 0x07：必须先写 0x8046 再写 0x8040
@@ -137,15 +142,29 @@ bool GT911Power::enter_gesture() {
     return false;
   }
   this->gesture_sent_ = true;
-  delay(20);
-  // 手势模式空闲时 INT 应为低；仍为高说明没切过去，按普通模式唤醒处理。
-  // 注意：即使这里判失败，退出路径也会 reset 一次，防止芯片其实已进手势模式
+  // 清掉可能残留的手势事件（手册 7.1：条件不满足时 host 也要清 0x814B），
+  // 否则一入睡就会被旧事件当成双击
+  this->write_reg_(0x814B, 0x00);
+
+  // 命令生效不是瞬时的（实测滞后数百 ms 才真正切过去），轮询 INT 变低
+  uint32_t waited = 0;
+  while (gpio_get_level(static_cast<gpio_num_t>(this->int_gpio_)) != 0 &&
+         waited < GESTURE_CONFIRM_TIMEOUT_MS) {
+    delay(20);
+    waited += 20;
+  }
   if (gpio_get_level(static_cast<gpio_num_t>(this->int_gpio_)) != 0) {
-    ESP_LOGW(TAG, "gesture mode not confirmed (INT high), fallback to normal wake");
+    ESP_LOGW(TAG, "gesture mode not confirmed (INT high after %ums), reset to normal wake",
+             (unsigned) waited);
+    // 芯片可能停在半切换状态：reset 回 Normal，确保上层按低电平唤醒是安全的
+    if (this->reset_chip_()) {
+      this->gesture_sent_ = false;
+      this->in_gesture_ = false;
+    }
     return false;
   }
   this->in_gesture_ = true;
-  ESP_LOGI(TAG, "gesture mode on (double-tap to wake)");
+  ESP_LOGI(TAG, "gesture mode on (double-tap to wake, INT low after %ums)", (unsigned) waited);
   return true;
 }
 
