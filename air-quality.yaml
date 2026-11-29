@@ -86,7 +86,7 @@ esphome:
       - script.execute: sync_settings_ui
       # 开机点亮，交给熄屏脚本统一管计时
       - script.execute: screen_wake
-      # 单次测量模式下，第一次读数本来要等 60 秒的轮询。
+      # 单次测量模式下，第一次读数本来要等一个采样周期（300 秒）的轮询。
       # 这里开机后主动触发一次测量，让第一屏真实数据在 13 秒左右出来
       # （8 秒等待：setup() 结束时已经自动发起过一次测量，约 2~7 秒，
       #  提前触发会撞上正在进行的测量被 NACK）
@@ -456,6 +456,9 @@ script:
           condition:
             lambda: "return id(g_asleep);"
           then:
+            # 让出当前 loop 再干活：面板重建约 150ms，不能留在触摸/运动组件的
+            # 回调里同步执行，否则会触发 "component took a long time" 警告
+            - delay: 1ms
             - lambda: |-
                 // 先拿回高频锁，再重建 RGB 面板（熄睡时销毁它释放了 PM 锁）。
                 // 重建失败（内部 DMA 内存不够）就保持睡着：不开背光、状态不动，
@@ -775,11 +778,11 @@ sensor:
     # 湿度由 41.6 降到 40.5（米家 41.6，差 1 个点，在 ±3% 内）。
     temperature_offset: 0.4°C
     # 单次测量模式：每次轮询才触发一次测量，传感器其余时间完全空闲。
-    # 这是唯一能真正做到"60 秒测一次"的模式——low_power_periodic 是硬件固定
+    # 这是唯一能真正做到"按间隔测一次"的模式——low_power_periodic 是硬件固定
     # 30 秒一轮，改不了；periodic 则是 5 秒一轮、加热丝几乎常开。
     measurement_mode: single_shot
-    # 每 60 秒触发一次测量（测量本身约 5 秒，读数在轮询后第 5 秒才出）
-    update_interval: 60s
+    # 每 5 分钟触发一次测量（测量本身约 5 秒，读数在轮询后第 5 秒才出）
+    update_interval: 300s
 
   # 电池电压：板载 200k/100k 分压 1/3 接到 GPIO4（ADC1_CH3，不受 WiFi 影响）
   # 系数取自微雪官方 demo BAT_Driver.cpp：×3.0，0.992857 是它的校准偏移
@@ -788,10 +791,10 @@ sensor:
     id: bat_v
     name: "Battery Voltage"
     attenuation: 12db
-    update_interval: 60s
+    update_interval: 300s
     filters:
       - multiply: 3.0216       # 1/3 分压 × 官方 0.992857 校准
-    # 每分钟一行，用来看分压系数对不对（万用表量电池端电压对一下）
+    # 每 5 分钟一行，用来看分压系数对不对（万用表量电池端电压对一下）
     on_value:
       - logger.log:
           level: INFO
@@ -2130,11 +2133,11 @@ interval:
           static uint32_t last_probe_ms = 0;
           static bool silent_logged = false;
           static int last_werr = -1, last_rerr = -1, last_raw = -1;
-          // 盲区修复：从未读到过（g_last_ok_ms==0）也纳入诊断，以开机 3 分钟为界。
+          // 盲区修复：从未读到过（g_last_ok_ms==0）也纳入诊断，以开机 7 分钟为界。
           // 不能再看 sim——虚焊时 sim 一直为真，旧条件会把诊断整体屏蔽。
           bool sensor_seen = id(g_last_ok_ms) != 0;
-          bool sensor_silent = sensor_seen ? (millis() - id(g_last_ok_ms) > 180000UL)
-                                           : (millis() > 180000UL);
+          bool sensor_silent = sensor_seen ? (millis() - id(g_last_ok_ms) > 420000UL)
+                                           : (millis() > 420000UL);
           auto stall_append = [](const char *ent) {
             std::string s = id(g_stall_log) + ent;
             if (s.size() > 250) s = s.substr(s.find(';', s.size() - 250) + 1);
@@ -2203,9 +2206,9 @@ interval:
           // 否则每秒都会 invalidate 一次，LVGL 白白重绘 + 往 PSRAM 搬 614KB。
           if (id(g_asleep)) return;
 
-          // 数据超时：传感器 60 秒一个样本，超过 180 秒（3 个周期）才算断
+          // 数据超时：传感器 300 秒一个样本，超过 420 秒（漏一个周期）才算断
           bool stale = !sim && id(g_last_ok_ms) != 0 &&
-                       (millis() - id(g_last_ok_ms)) > 180000UL;
+                       (millis() - id(g_last_ok_ms)) > 420000UL;
 
           lv_color_t c, bg, bd;
           const char *level;
@@ -2434,7 +2437,7 @@ interval:
                   // 数据超时：开关位报 off，远端能看出传感器已失效，
                   // 不会把最后一组旧值当新鲜数据一直读
                   bool stale = id(g_last_ok_ms) != 0 &&
-                               (millis() - id(g_last_ok_ms)) > 180000UL;
+                               (millis() - id(g_last_ok_ms)) > 420000UL;
                   if (stale) {
                     snprintf(buf, sizeof(buf), "#%.1f#%.1f#off", id(g_temp), id(g_hum));
                   } else {
