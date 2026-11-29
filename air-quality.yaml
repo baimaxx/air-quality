@@ -106,6 +106,19 @@ esphome:
       - lambda: |-
           ESP_LOGI("wifilog", "wifi 累计断线 %u 次，离线 %u 分钟",
                    (unsigned) id(g_wifi_drop_cnt), (unsigned) id(g_wifi_off_min));
+      # GT911 配置诊断（只读）：0x8055 低 4 位 = 无触摸多久后自动进 Green
+      # 低功耗模式（0~15 秒），0x804D/0x804E = 模块开关。用来确认芯片当前
+      # 是否已经靠自动空闲降到 Green（3.3mA 档），还是仍停在 Normal
+      - lambda: |-
+          uint8_t reg[2] = {0x80, 0x47};
+          uint8_t cfg[16] = {0};
+          if ((int) id(i2c_bus)->write(0x5D, reg, 2) == 0 &&
+              (int) id(i2c_bus)->read(0x5D, cfg, sizeof(cfg)) == 0) {
+            ESP_LOGI("gt911cfg", "ver=%d msw1=%02X msw2=%02X lpctl=%02X refresh=%02X",
+                     cfg[0], cfg[6], cfg[7], cfg[14], cfg[15]);
+          } else {
+            ESP_LOGW("gt911cfg", "read config failed");
+          }
       - component.update: scd41
       # 有界重试：每 60 秒算一次尝试，5 次都失败才关射频（见 wifi_retry）
       - script.execute: wifi_retry
@@ -132,6 +145,10 @@ esp32:
   framework:
     type: arduino
     version: 3.3.12
+    # WiFi 睡眠相关代码放进 IRAM，缩短每次浅睡唤醒的取指时间
+    # （Espressif 低功耗指南的推荐项）
+    sdkconfig_options:
+      CONFIG_ESP_WIFI_SLP_IRAM_OPT: "y"
 
 psram:
   mode: octal
@@ -150,6 +167,12 @@ power_management:
 # CPU 高频锁：亮屏持有（240MHz 渲染），熄屏释放（降频+浅睡）
 pm_hold:
   id: pm_hold_cmp
+  # 浅睡期间的触摸唤醒：GT911 触摸时 INT(GPIO16) 保持低电平，用 GPIO 电平
+  # 唤醒立即响应，替代 150ms 轮询；1 秒轮询只作兜底（见 touch_check 脚本）。
+  # 号码必须与 touchscreen.gt911 的 interrupt_pin 一致
+  touch_int_gpio: 16
+  on_wake:
+    - script.execute: touch_check
 
 logger:
   level: INFO
@@ -537,6 +560,31 @@ script:
             - lambda: |-
                 id(lcd)->panel_stop();
                 id(pm_hold_cmp)->cpu_sleep();
+
+  # 熄屏期间的触摸检查：主路径是 pm_hold 的 GPIO 电平唤醒（见 pm_hold 配置），
+  # 本脚本由 GPIO 唤醒触发、也由 1 秒轮询兜底调用（INT 卡低被保护关闭时
+  # 仍能点亮）。读到触摸后立即清状态——这次触摸被消费，
+  # 点亮那一下不会顺带触发界面控件。
+  - id: touch_check
+    mode: single
+    then:
+      - if:
+          condition:
+            lambda: |-
+              if (!id(g_asleep) || id(g_lowbat)) return false;
+              uint8_t reg[2] = {0x81, 0x4E};
+              uint8_t status = 0;
+              if ((int) id(i2c_bus)->write(0x5D, reg, 2) != 0) return false;
+              if ((int) id(i2c_bus)->read(0x5D, &status, 1) != 0) return false;
+              if ((status & 0x80) == 0) return false;
+              uint8_t clr[3] = {0x81, 0x4E, 0x00};
+              id(i2c_bus)->write(0x5D, clr, 3);
+              return true;
+          then:
+            - lambda: |-
+                id(g_wake_src) = 1;
+                id(g_active_ms) = millis();
+            - script.execute: screen_wake
 
   # 上电连 WiFi：每 60 秒算一次尝试，最多 5 次（共约 5 分钟）。
   # 期间 ESPHome 自己每 ~10 秒重试一次，这里只负责"什么时候放弃"。
@@ -2384,6 +2432,20 @@ interval:
             lv_obj_set_style_border_color(id(trend_state), bd, 0);
           }
 
+  # 熄屏期间每秒兜底读一次 GT911 状态寄存器（0x814E）：主路径是 pm_hold 的
+  # GPIO 电平唤醒，这里只防 INT 唤醒失效或卡低保护关闭后摸不亮。
+  - interval: 1s
+    then:
+      - if:
+          condition:
+            lambda: "return id(g_asleep) && !id(g_lowbat);"
+          then:
+            - script.execute: touch_check
+  # 测试分支：每 10 分钟把 esp_pm 的锁状态打到串口，用来确认浅睡没被别的
+  # 组件卡住（USB 接电脑时浅睡本身会被禁用，属预期，看锁列表即可）
+  - interval: 10min
+    then:
+      - lambda: esp_pm_dump_locks(stdout);
   # 每分钟往巴法云推一条传感器数据。
   # 巴法云规定 004（传感器）设备的消息格式必须是：
   #   #温度#湿度#开关状态#空气质量#pm2.5#二氧化碳浓度
@@ -2391,34 +2453,6 @@ interval:
   # 注意：往 004 主题发裸数字（比如 "946"）巴法云解析不了，米家同步过去是空设备。
   # 复位原因和黑匣子只在 mqtt on_connect 发一次（见上），这里不重复发，
   # 每分钟只保留下面这一条真正变化的数据。
-  # 熄屏期间的触摸兜底轮询：浅睡时 GPIO 边沿中断会丢（GT911 用下降沿，
-  # INT 拉低发生在睡眠中，唤醒时边沿已经过去），所以每 150ms 直接读
-  # 触摸状态寄存器（0x814E），有数据就点亮屏幕。这次触摸数据会被读掉，
-  # 点亮那一下不会顺带触发界面控件。
-  - interval: 150ms
-    then:
-      - if:
-          condition:
-            lambda: |-
-              if (!id(g_asleep) || id(g_lowbat)) return false;
-              uint8_t reg[2] = {0x81, 0x4E};
-              uint8_t status = 0;
-              if ((int) id(i2c_bus)->write(0x5D, reg, 2) != 0) return false;
-              if ((int) id(i2c_bus)->read(0x5D, &status, 1) != 0) return false;
-              if ((status & 0x80) == 0) return false;
-              uint8_t clr[3] = {0x81, 0x4E, 0x00};
-              id(i2c_bus)->write(0x5D, clr, 3);
-              return true;
-          then:
-            - lambda: |-
-                id(g_wake_src) = 1;
-                id(g_active_ms) = millis();
-            - script.execute: screen_wake
-  # 测试分支：每 10 分钟把 esp_pm 的锁状态打到串口，用来确认浅睡没被别的
-  # 组件卡住（USB 接电脑时浅睡本身会被禁用，属预期，看锁列表即可）
-  - interval: 10min
-    then:
-      - lambda: esp_pm_dump_locks(stdout);
   - interval: 60s
     then:
       # 离线分钟统计：开机 2 分钟后，只要没连上就记一分钟
