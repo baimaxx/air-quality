@@ -53,6 +53,7 @@ class PMHold : public Component {
   bool touch_wake_high_{false};
   bool touch_wake_armed_{false};
   bool touch_wake_fired_{false};
+  bool gpio_cause_handled_{false};
   uint32_t touch_low_since_{0};
   Trigger<> touch_wake_trigger_;
 };

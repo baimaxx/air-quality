@@ -24,10 +24,12 @@ class GT911Power : public Component, public i2c::I2CDevice {
   void set_int_gpio(int gpio) { this->int_gpio_ = gpio; }
   void set_reset_pin(GPIOPin *pin) { this->reset_pin_ = pin; }
 
-  // 返回 true 表示芯片确认已进入手势模式（空闲时 INT 为低），
+  // 返回 true 表示芯片确认已进入手势模式（0x8140 读回 ASCII "GEST"），
   // false 时上层应回退到普通模式唤醒（INT 低电平触摸唤醒）
   bool enter_gesture();
-  void exit_gesture();
+  // 返回 true 表示已复位回 Normal 模式（0x8140 不再是 "GEST"）；
+  // false 时上层应保持熄屏，不要恢复触摸中断
+  bool exit_gesture();
 
  protected:
   bool read_reg_(uint16_t reg, uint8_t *data, size_t len);
@@ -35,6 +37,8 @@ class GT911Power : public Component, public i2c::I2CDevice {
   bool read_config_(uint8_t *buf);
   bool write_config_(uint8_t *buf);
   bool reset_chip_();
+  // 1 = Gesture（0x8140 为 "GEST"），0 = Normal（产品 ID），-1 = I2C 读失败
+  int read_mode_();
 
   int int_gpio_{-1};
   GPIOPin *reset_pin_{nullptr};

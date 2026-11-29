@@ -68,21 +68,37 @@ void PMHold::disable_touch_irq() {
 void PMHold::loop() {
   if (this->touch_int_gpio_ < 0 || this->held_ || !this->touch_wake_armed_)
     return;
-  // 电平判定而不是查唤醒原因：INT 处于"有事件"电平（普通模式触摸为低、
-  // 手势模式双击为高）时触发一次，脚本读掉状态后电平恢复；恢复前不重复
-  // 触发。INT 长时间停在事件电平说明信号异常，关掉唤醒保住浅睡
-  bool active = gpio_get_level(static_cast<gpio_num_t>(this->touch_int_gpio_)) == (this->touch_wake_high_ ? 1 : 0);
-  if (!active) {
-    this->touch_wake_fired_ = false;
-    return;
-  }
-  if (!this->touch_wake_fired_) {
+  auto gpio = static_cast<gpio_num_t>(this->touch_int_gpio_);
+  bool active = gpio_get_level(gpio) == (this->touch_wake_high_ ? 1 : 0);
+  bool gpio_wake = esp_sleep_get_wakeup_cause() == ESP_SLEEP_WAKEUP_GPIO;
+  if (!gpio_wake)
+    this->gpio_cause_handled_ = false;
+
+  // 电平判定：INT 处于"有事件"电平（普通模式触摸为低、手势模式双击为高）
+  // 时触发一次，脚本读掉状态后电平恢复；恢复前不重复触发
+  if (active && !this->touch_wake_fired_) {
     this->touch_wake_fired_ = true;
+    this->gpio_cause_handled_ = true;
     this->touch_low_since_ = millis();
     this->touch_wake_trigger_.trigger();
     return;
   }
-  if (millis() - this->touch_low_since_ > TOUCH_STUCK_MS) {
+  if (!active)
+    this->touch_wake_fired_ = false;
+
+  // 手势模式的 INT 是 ≥250µs 的高脉冲：CPU 从浅睡醒来时可能已回落到空闲
+  // 低电平，只看电平会漏掉双击。本轮休眠由 GPIO 唤醒（本组件只注册了这一
+  // 路）就补查一次手势寄存器；pending 电平在下一轮会由 touch_check 读掉
+  if (gpio_wake && !this->gpio_cause_handled_) {
+    this->gpio_cause_handled_ = true;
+    this->touch_wake_fired_ = true;
+    this->touch_low_since_ = millis();
+    ESP_LOGI(TAG, "gpio wake with INT already idle, check gesture register");
+    this->touch_wake_trigger_.trigger();
+    return;
+  }
+
+  if (active && this->touch_wake_fired_ && millis() - this->touch_low_since_ > TOUCH_STUCK_MS) {
     ESP_LOGW(TAG, "touch INT stuck at wake level, gpio wake disabled until next sleep");
     this->disarm_touch_wake_();
   }

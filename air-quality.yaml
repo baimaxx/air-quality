@@ -512,8 +512,17 @@ script:
                 // 重建失败（内部 DMA 内存不够）就保持睡着：不开背光、状态不动，
                 // 等下次触摸再重试（st7701s 熄屏时预留了 bounce buffer 内存）
                 id(pm_hold_cmp)->cpu_awake();
-                // 手势模式唤醒后 reset 回正常触摸模式（约 50ms）；没进过手势则跳过
-                id(gt911_pm)->exit_gesture();
+                // 手势模式唤醒后 reset 回正常触摸模式（约 50ms）；没进过手势则跳过。
+                // 复位失败就别恢复触摸中断、保持熄屏等下次再试，否则手势数据会被
+                // 当成触摸，表现为点不动或坐标漂移
+                if (!id(gt911_pm)->exit_gesture()) {
+                  ESP_LOGE("wakeperf", "gt911 not restored to normal, stay asleep");
+                  bool gesture = id(gt911_pm)->enter_gesture();
+                  id(pm_hold_cmp)->set_touch_wake_high(gesture);
+                  id(pm_hold_cmp)->cpu_sleep();
+                  id(g_wake_fail) = true;
+                  return;
+                }
                 uint32_t t0 = millis();
                 if (!id(lcd)->panel_start()) {
                   ESP_LOGE("wakeperf", "panel rebuild failed after %ums, stay asleep", (unsigned) (millis() - t0));
