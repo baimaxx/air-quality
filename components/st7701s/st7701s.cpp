@@ -8,12 +8,14 @@
 namespace esphome::st7701s {
 
 // bounce buffer 行数必须是 640 的约数：驱动要求 fb_size % bb_size == 0
-// （614400 字节 ÷ (480×行数×2)）。20 行时唤醒分配成功率卡在临界点
-// （释放后最大块 18944 < 19200），降到 16 行后单块只需 15360。
+// （614400 字节 ÷ (480×行数×2)）。10 行 = ESPHome 内置默认，两个 bounce 只要
+// 2×(9600+4) ≈ 19.2K；唤醒时池里一般有一个 30K 左右的空闲块，稳够。
+// 16 行两个要 30728 字节，实测唤醒池最大块 30720，差 8 字节永远差一点；
+// 20 行更不可能（TLSF GoodFit 对 >16K 请求按 512B 档位向上取整，19200→19456）。
 // 唤醒时按下面的顺序降级尝试，最后 0 行 = 不用 bounce buffer（无内部内存分配）。
-static constexpr int BOUNCE_LINES[] = {16, 8, 0};
-// 预留时每块多加的裕量：驱动在建 bounce buffer 之前会先分配 ~1KB 的
-// 结构体/通道/中断，会把释放出来的块切掉一部分，用裕量吸收。
+static constexpr int BOUNCE_LINES[] = {10, 8, 0};
+// 预留时在 bounce 字节之上多留 2KB 吸收驱动建面板前的 ~1KB 分配，并把结果
+// 向上取整到 512 字节，保证预留请求本身不会踩 TLSF 的档位取整。
 static constexpr size_t RESERVE_SLACK = 2048;
 
 void ST7701S::setup() {
@@ -103,7 +105,8 @@ void ST7701S::panel_stop() {
 }
 
 void ST7701S::reserve_buffers_() {
-  const size_t bb_size = this->width_ * BOUNCE_LINES[0] * 2 + RESERVE_SLACK;
+  // 9600+2048 向上取整到 512 → 12288，避免预留请求自己触发 GoodFit 取整
+  const size_t bb_size = (this->width_ * BOUNCE_LINES[0] * 2 + RESERVE_SLACK + 511) & ~static_cast<size_t>(511);
   for (auto &buf : this->bb_reserve_) {
     if (buf == nullptr)
       buf = heap_caps_aligned_calloc(64, 1, bb_size, MALLOC_CAP_INTERNAL | MALLOC_CAP_DMA | MALLOC_CAP_8BIT);
