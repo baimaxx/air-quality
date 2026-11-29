@@ -90,6 +90,8 @@ bool GT911Power::reset_chip_() {
   this->reset_pin_->digital_write(true);
   delay(30);
   gpio_set_direction(gpio, GPIO_MODE_INPUT);
+  // 手册 4.3：INT 交还输入后至少等 50ms 再访问配置区，否则配置可能读回 0
+  delay(60);
   // 等芯片启动：产品 ID 读到 ACK 即认为就绪
   uint8_t id[4];
   for (int i = 0; i < 10; i++) {
@@ -98,6 +100,11 @@ bool GT911Power::reset_chip_() {
     delay(10);
   }
   return false;
+}
+
+bool GT911Power::is_normal_() {
+  uint8_t id[4] = {0};
+  return this->read_reg_(0x8140, id, sizeof(id)) && id[0] == '9' && id[1] == '1' && id[2] == '1';
 }
 
 // 0x8140 在 Normal 模式是产品 ID（"911"），在 Gesture 模式变成手势 ID
@@ -117,8 +124,7 @@ bool GT911Power::enter_gesture() {
   if (this->int_gpio_ < 0 || this->reset_pin_ == nullptr)
     return false;
 
-  // 每次入睡都读一遍配置：唤醒时的 reset 会重新载入 NVM 配置，
-  // 万一上次没写成功（或换了芯片），这里能自愈。
+  // 每次入睡都读一遍配置：万一上次没写成功（或换过芯片），这里能自愈。
   // 读回不可信（失败或分辨率全 0）时先复位芯片再读一次：芯片在
   // Reset/Gesture 等状态下配置区不映射，此时把 0 写回去会毁掉触摸配置
   uint8_t cfg[CONFIG_LEN];
@@ -129,7 +135,12 @@ bool GT911Power::enter_gesture() {
       this->in_gesture_ = false;
     }
     if (!this->read_config_(cfg) || !config_sane(cfg)) {
-      ESP_LOGE(TAG, "config still invalid after reset, keep normal touch wake");
+      uint8_t id[4] = {0};
+      bool id_ok = this->read_reg_(0x8140, id, sizeof(id));
+      ESP_LOGE(TAG,
+               "config still invalid after reset (id=%s %02X %02X %02X %02X, cfg=%02X %02X %02X %02X %02X), "
+               "keep normal touch wake",
+               id_ok ? "ok" : "ERR", id[0], id[1], id[2], id[3], cfg[0], cfg[1], cfg[2], cfg[3], cfg[4]);
       return false;
     }
   }
@@ -199,7 +210,9 @@ bool GT911Power::enter_gesture() {
     return false;
   }
   this->in_gesture_ = true;
-  ESP_LOGI(TAG, "gesture mode on (double-tap to wake, GEST after %ums, INT=%d)", (unsigned) waited,
+  ESP_LOGI(TAG, "gesture mode on (ver=%u res=%ux%u, GEST after %ums, INT=%d)", (unsigned) cfg[IDX_VERSION],
+           (unsigned) (cfg[1] | (static_cast<uint16_t>(cfg[2]) << 8)),
+           (unsigned) (cfg[3] | (static_cast<uint16_t>(cfg[4]) << 8)), (unsigned) waited,
            gpio_get_level(static_cast<gpio_num_t>(this->int_gpio_)));
   return true;
 }
@@ -207,29 +220,49 @@ bool GT911Power::enter_gesture() {
 bool GT911Power::exit_gesture() {
   if (!this->gesture_sent_)
     return true;
-  if (!this->reset_chip_()) {
-    // 保持 gesture_sent_，下次唤醒/入睡再试，避免芯片残留在手势模式
-    ESP_LOGE(TAG, "reset after gesture failed, will retry next wake");
-    return false;
-  }
-  // 复位后确认真的回到 Normal（0x8140 不再是 GEST）；没回去就再复位一次，
-  // 否则恢复触摸中断后手势数据会被当成触摸，表现为点不动或坐标漂移
-  int mode = this->read_mode_();
-  if (mode != 0) {
-    delay(30);
-    mode = this->read_mode_();
-  }
-  if (mode != 0) {
-    ESP_LOGW(TAG, "chip not normal after reset (mode=%d), retry reset", mode);
-    if (!this->reset_chip_() || this->read_mode_() != 0) {
-      ESP_LOGE(TAG, "reset retry failed, chip may still be in gesture mode");
-      return false;
+
+  // 0x814B 只在手势模式可写（Normal 下是只读的分辨率寄存器），先清掉残留手势
+  this->write_reg_(0x814B, 0x00);
+  // 首选命令 0 回 Normal，不碰复位脚：实测复位后芯片的配置区会长时间读回
+  // 全 0（分辨率校验不通过），下次入睡进不了手势模式，双击唤醒就此消失
+  if (this->write_reg_(0x8040, 0x00)) {
+    // 模式切换不是瞬时的，轮询产品 ID 最多 300ms 再判失败
+    bool normal = false;
+    for (int i = 0; i < 10 && !normal; i++) {
+      delay(20);
+      normal = this->is_normal_();
     }
+    if (normal) {
+      this->write_reg_(0x814E, 0x00);
+      this->gesture_sent_ = false;
+      this->in_gesture_ = false;
+      ESP_LOGI(TAG, "gesture mode off (cmd 0, INT=%d)",
+               gpio_get_level(static_cast<gpio_num_t>(this->int_gpio_)));
+      return true;
+    }
+    uint8_t id[4] = {0};
+    this->read_reg_(0x8140, id, sizeof(id));
+    ESP_LOGW(TAG, "cmd 0 exit unconfirmed (id=%02X %02X %02X %02X), reset fallback", id[0], id[1],
+             id[2], id[3]);
+  } else {
+    ESP_LOGW(TAG, "cmd 0 write failed, reset fallback");
   }
-  this->gesture_sent_ = false;
-  this->in_gesture_ = false;
-  ESP_LOGI(TAG, "gesture mode off (chip back to normal)");
-  return true;
+
+  // 兜底：复位回 Normal（手册 7.1 的官方流程），每次都要用产品 ID "911" 验证
+  for (int attempt = 0; attempt < 2; attempt++) {
+    if (this->reset_chip_() && this->is_normal_()) {
+      this->write_reg_(0x814E, 0x00);
+      this->gesture_sent_ = false;
+      this->in_gesture_ = false;
+      ESP_LOGI(TAG, "gesture mode off (reset, INT=%d)",
+               gpio_get_level(static_cast<gpio_num_t>(this->int_gpio_)));
+      return true;
+    }
+    ESP_LOGW(TAG, "reset attempt %d did not return to normal", attempt + 1);
+  }
+  // 保持 gesture_sent_，下次唤醒/入睡再试，避免芯片残留在手势模式
+  ESP_LOGE(TAG, "reset retry failed, chip may still be in gesture mode");
+  return false;
 }
 
 void GT911Power::dump_config() {
