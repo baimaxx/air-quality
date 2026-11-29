@@ -98,6 +98,12 @@ class ST7701S final : public display::Display,
   void write_sequence_(uint8_t cmd, size_t len, const uint8_t *bytes);
   void write_init_sequence_();
   esp_lcd_rgb_panel_config_t build_rgb_config_();
+  // IDF 的 RGB 驱动要从内部 DMA 内存给 2 条 bounce buffer（各 width*20*2 字节）
+  // 连续分配；熄屏销毁面板后这块会被别人拿走，重建时经常 ESP_ERR_NO_MEM。
+  // 熄屏后立刻把同尺寸内存预留住，重建前释放，让驱动原样拿回去。
+  void reserve_buffers_();
+  void release_reserve_();
+  void *bb_reserve_[2] = {nullptr, nullptr};
 
   InternalGPIOPin *de_pin_{nullptr};
   InternalGPIOPin *pclk_pin_{nullptr};

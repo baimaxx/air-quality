@@ -22,6 +22,7 @@ class PMHold : public Component {
 
  protected:
   esp_pm_lock_handle_t cpu_lock_{nullptr};
+  bool held_{false};
 };
 
 }  // namespace esphome::pm_hold

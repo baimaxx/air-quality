@@ -24,13 +24,17 @@ void PMHold::dump_config() {
 }
 
 void PMHold::cpu_awake() {
-  if (this->cpu_lock_ != nullptr)
+  if (this->cpu_lock_ != nullptr && !this->held_) {
     esp_pm_lock_acquire(this->cpu_lock_);
+    this->held_ = true;
+  }
 }
 
 void PMHold::cpu_sleep() {
-  if (this->cpu_lock_ != nullptr)
+  if (this->cpu_lock_ != nullptr && this->held_) {
     esp_pm_lock_release(this->cpu_lock_);
+    this->held_ = false;
+  }
 }
 
 }  // namespace esphome::pm_hold

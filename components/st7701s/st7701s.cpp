@@ -3,6 +3,7 @@
 #include "esphome/core/gpio.h"
 #include "esphome/core/log.h"
 #include <driver/gpio.h>
+#include <esp_heap_caps.h>
 
 namespace esphome::st7701s {
 
@@ -47,11 +48,14 @@ esp_lcd_rgb_panel_config_t ST7701S::build_rgb_config_() {
 bool ST7701S::panel_start() {
   if (this->handle_ != nullptr)
     return true;
+  this->release_reserve_();
   auto config = this->build_rgb_config_();
   esp_err_t err = esp_lcd_new_rgb_panel(&config, &this->handle_);
   if (err != ESP_OK) {
     esph_log_e(TAG, "lcd_new_rgb_panel failed: %s", esp_err_to_name(err));
     this->handle_ = nullptr;
+    // 失败也把预留抢回来，下一次重建还有机会
+    this->reserve_buffers_();
     return false;
   }
   err = esp_lcd_panel_reset(this->handle_);
@@ -61,6 +65,7 @@ bool ST7701S::panel_start() {
     esph_log_e(TAG, "lcd panel reset/init failed: %s", esp_err_to_name(err));
     esp_lcd_panel_del(this->handle_);
     this->handle_ = nullptr;
+    this->reserve_buffers_();
     return false;
   }
   this->pclk_current_ = this->pclk_frequency_;
@@ -80,6 +85,28 @@ void ST7701S::panel_stop() {
   this->handle_ = nullptr;
   this->pclk_current_ = 0;
   esph_log_i(TAG, "panel stopped (dma off, pm lock released)");
+  this->reserve_buffers_();
+}
+
+void ST7701S::reserve_buffers_() {
+  const size_t bb_size = this->width_ * 20 * 2;  // 与 config.bounce_buffer_size_px 一致（2 字节/像素）
+  for (auto &buf : this->bb_reserve_) {
+    if (buf == nullptr)
+      buf = heap_caps_aligned_calloc(64, 1, bb_size, MALLOC_CAP_INTERNAL | MALLOC_CAP_DMA | MALLOC_CAP_8BIT);
+  }
+  ESP_LOGI(TAG, "bb reserve %s/%s, internal dma free %u largest %u",
+           this->bb_reserve_[0] != nullptr ? "ok" : "FAIL", this->bb_reserve_[1] != nullptr ? "ok" : "FAIL",
+           (unsigned) heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_DMA | MALLOC_CAP_8BIT),
+           (unsigned) heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_DMA | MALLOC_CAP_8BIT));
+}
+
+void ST7701S::release_reserve_() {
+  for (auto &buf : this->bb_reserve_) {
+    if (buf != nullptr) {
+      free(buf);
+      buf = nullptr;
+    }
+  }
 }
 
 void ST7701S::update_pclk_frequency(uint32_t freq_hz) {

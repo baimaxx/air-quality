@@ -341,6 +341,10 @@ globals:
   - id: g_asleep
     type: bool
     initial_value: 'false'
+  # 最近一次唤醒时面板重建失败（保持睡着，等下次触摸重试）
+  - id: g_wake_fail
+    type: bool
+    initial_value: 'false'
   # 强制下一次刷新界面。熄屏期间界面是冻结的，唤醒后必须无条件重画一次，
   # 否则数值没变时会一直显示熄屏前的旧内容。
   - id: g_ui_force
@@ -453,13 +457,20 @@ script:
             lambda: "return id(g_asleep);"
           then:
             - lambda: |-
-                id(g_asleep) = false;
-                id(g_ui_force) = true;
-                // 先拿回高频锁，再重建 RGB 面板（熄睡时销毁它释放了 PM 锁），
-                // 最后叫醒面板
+                // 先拿回高频锁，再重建 RGB 面板（熄睡时销毁它释放了 PM 锁）。
+                // 重建失败（内部 DMA 内存不够）就保持睡着：不开背光、状态不动，
+                // 等下次触摸再重试（st7701s 熄屏时预留了 bounce buffer 内存）
                 id(pm_hold_cmp)->cpu_awake();
                 uint32_t t0 = millis();
-                id(lcd)->panel_start();
+                if (!id(lcd)->panel_start()) {
+                  ESP_LOGE("wakeperf", "panel rebuild failed after %ums, stay asleep", (unsigned) (millis() - t0));
+                  id(pm_hold_cmp)->cpu_sleep();
+                  id(g_wake_fail) = true;
+                  return;
+                }
+                id(g_wake_fail) = false;
+                id(g_asleep) = false;
+                id(g_ui_force) = true;
                 id(lcd)->panel_sleep_out();
                 ESP_LOGI("wakeperf", "panel rebuild+sleep_out %ums", (unsigned) (millis() - t0));
                 char e[16];
@@ -468,6 +479,12 @@ script:
                 std::string s = id(g_screen_log) + e;
                 if (s.size() > 250) s = s.substr(s.find(';', s.size() - 250) + 1);
                 id(g_screen_log) = s;
+            # 面板没重建出来就别继续（别开背光装醒着），等下次触摸
+            - if:
+                condition:
+                  lambda: "return id(g_wake_fail);"
+                then:
+                  - script.stop: screen_wake
             - lvgl.resume:
       - light.turn_on:
           id: backlight
