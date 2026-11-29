@@ -113,14 +113,15 @@ esphome:
 # 本地覆盖的 st7701s 组件。相对内置版改了四处：
 #   1. loop() 不再每轮 restart，避免周期性打断 RGB DMA 导致画面上下跳动
 #   2. bounce buffer 20 行（内置 10 行），减少 PSRAM 读取的碎块
-#   3. 新增 update_pclk_frequency()，供熄屏时降低面板扫描频率
-#   4. 新增 panel_sleep_in/out()，熄屏时关掉面板内部电路，唤屏时叫醒
+#   3. 新增 update_pclk_frequency()（保留备用）与 panel_sleep_in/out()
+#   4. 新增 panel_stop()/panel_start()：熄屏销毁 RGB 面板释放 PM 锁，
+#      让芯片能进自动浅睡；唤醒按同一套引脚/时序重建
 # 放本地是为了升级 ESPHome 不被覆盖。
 external_components:
   - source:
       type: local
       path: components
-    components: [st7701s]
+    components: [st7701s, pm_hold]
 
 esp32:
   board: esp32-s3-devkitc-1
@@ -135,6 +136,20 @@ esp32:
 psram:
   mode: octal
   speed: 80MHz
+
+# 自动浅睡：空闲时 CPU 降到 min_frequency，再进 light sleep。
+# 注意 RGB 面板在"存在"期间会持有 ESP_PM_NO_LIGHT_SLEEP 锁（IDF 驱动行为），
+# 所以熄屏时必须先 panel_stop() 销毁面板，浅睡才会真正生效（见 screen_wake）。
+power_management:
+  - platform: esp32_power_management
+    enable_light_sleep: true
+    max_frequency: 240MHz
+    min_frequency: 40MHz
+    profiling: true
+
+# CPU 高频锁：亮屏持有（240MHz 渲染），熄屏释放（降频+浅睡）
+pm_hold:
+  id: pm_hold_cmp
 
 logger:
   level: INFO
@@ -420,14 +435,15 @@ script:
                   - lambda: |-
                       id(g_asleep) = true;
                       id(lcd)->panel_sleep_in();
-                      setCpuFrequencyMhz(80);
-                      id(lcd)->update_pclk_frequency(1500000);
                       char e[12];
                       snprintf(e, sizeof(e), "D%u;", (unsigned) (millis() / 60000));
                       std::string s = id(g_screen_log) + e;
                       if (s.size() > 250) s = s.substr(s.find(';', s.size() - 250) + 1);
                       id(g_screen_log) = s;
                   - lvgl.pause:
+                  - lambda: |-
+                      id(lcd)->panel_stop();
+                      id(pm_hold_cmp)->cpu_sleep();
             - script.stop: screen_wake
       # 只在真正从熄屏状态唤醒时才恢复主频并继续渲染。
       # 亮屏期间每次触摸/运动都会 restart 本脚本，若无条件 resume，
@@ -439,10 +455,13 @@ script:
             - lambda: |-
                 id(g_asleep) = false;
                 id(g_ui_force) = true;
-                // 先把扫描频率和主频拉回来，再叫醒面板、恢复渲染和背光，唤醒瞬间才不闪
-                id(lcd)->update_pclk_frequency(12000000);
-                setCpuFrequencyMhz(240);
+                // 先拿回高频锁，再重建 RGB 面板（熄睡时销毁它释放了 PM 锁），
+                // 最后叫醒面板
+                id(pm_hold_cmp)->cpu_awake();
+                uint32_t t0 = millis();
+                id(lcd)->panel_start();
                 id(lcd)->panel_sleep_out();
+                ESP_LOGI("wakeperf", "panel rebuild+sleep_out %ums", (unsigned) (millis() - t0));
                 char e[16];
                 snprintf(e, sizeof(e), "L%u%c;", (unsigned) (millis() / 60000),
                          id(g_wake_src) == 1 ? 'T' : (id(g_wake_src) == 2 ? 'M' : '?'));
@@ -483,21 +502,21 @@ script:
                 transition_length: 500ms
             # 等背光真正黑掉再动面板，否则降频瞬间的重启会被看到
             - delay: 600ms
-            # 熄屏后的省电五连：面板 sleep-in（停内部 DC-DC，省 6~10mA）、
-            # CPU 240→80MHz、PCLK 12→1.5MHz、暂停 LVGL 渲染。
-            # 面板扫描停不掉（扫描由 SoC 的 DMA 驱动），12MHz 时每秒要从
-            # PSRAM 读 17MB，降到 1.5MHz 只剩约 2.1MB/s。
+            # 熄屏：背光黑 → 面板 sleep-in → 暂停 LVGL → 销毁 RGB 面板释放
+            # PM 锁（浅睡的前提）→ 释放 CPU 高频锁。面板供电和寄存器保留，
+            # 唤醒时 panel_start() 重建即可，不用重发初始化序列。
             - lambda: |-
                 id(g_asleep) = true;
                 id(lcd)->panel_sleep_in();
-                setCpuFrequencyMhz(80);
-                id(lcd)->update_pclk_frequency(1500000);
                 char e[12];
                 snprintf(e, sizeof(e), "D%u;", (unsigned) (millis() / 60000));
                 std::string s = id(g_screen_log) + e;
                 if (s.size() > 250) s = s.substr(s.find(';', s.size() - 250) + 1);
                 id(g_screen_log) = s;
             - lvgl.pause:
+            - lambda: |-
+                id(lcd)->panel_stop();
+                id(pm_hold_cmp)->cpu_sleep();
 
   # 上电连 WiFi：每 60 秒算一次尝试，最多 5 次（共约 5 分钟）。
   # 期间 ESPHome 自己每 ~10 秒重试一次，这里只负责"什么时候放弃"。
@@ -2058,19 +2077,11 @@ interval:
           if (bat_mv >= 0) {
             if (!id(g_lowbat) && bat_mv < 315) {
               id(g_lowbat) = true;
-              ESP_LOGW("bat", "低电 %d mV，熄屏降频", bat_mv * 10);
+              ESP_LOGW("bat", "低电 %d mV，熄屏", bat_mv * 10);
               id(backlight).turn_off().perform();
-              if (!id(g_asleep)) {
-                setCpuFrequencyMhz(80);
-                id(lcd)->update_pclk_frequency(1500000);
-              }
             } else if (id(g_lowbat) && bat_mv > 335) {
               id(g_lowbat) = false;
               ESP_LOGI("bat", "电量恢复 %d mV", bat_mv * 10);
-              if (!id(g_asleep)) {
-                setCpuFrequencyMhz(240);
-                id(lcd)->update_pclk_frequency(12000000);
-              }
             }
           }
 
@@ -2360,6 +2371,34 @@ interval:
   # 注意：往 004 主题发裸数字（比如 "946"）巴法云解析不了，米家同步过去是空设备。
   # 复位原因和黑匣子只在 mqtt on_connect 发一次（见上），这里不重复发，
   # 每分钟只保留下面这一条真正变化的数据。
+  # 熄屏期间的触摸兜底轮询：浅睡时 GPIO 边沿中断会丢（GT911 用下降沿，
+  # INT 拉低发生在睡眠中，唤醒时边沿已经过去），所以每 150ms 直接读
+  # 触摸状态寄存器（0x814E），有数据就点亮屏幕。这次触摸数据会被读掉，
+  # 点亮那一下不会顺带触发界面控件。
+  - interval: 150ms
+    then:
+      - if:
+          condition:
+            lambda: |-
+              if (!id(g_asleep) || id(g_lowbat)) return false;
+              uint8_t reg[2] = {0x81, 0x4E};
+              uint8_t status = 0;
+              if ((int) id(i2c_bus)->write(0x5D, reg, 2) != 0) return false;
+              if ((int) id(i2c_bus)->read(0x5D, &status, 1) != 0) return false;
+              if ((status & 0x80) == 0) return false;
+              uint8_t clr[3] = {0x81, 0x4E, 0x00};
+              id(i2c_bus)->write(0x5D, clr, 3);
+              return true;
+          then:
+            - lambda: |-
+                id(g_wake_src) = 1;
+                id(g_active_ms) = millis();
+            - script.execute: screen_wake
+  # 测试分支：每 10 分钟把 esp_pm 的锁状态打到串口，用来确认浅睡没被别的
+  # 组件卡住（USB 接电脑时浅睡本身会被禁用，属预期，看锁列表即可）
+  - interval: 10min
+    then:
+      - lambda: esp_pm_dump_locks(stdout);
   - interval: 60s
     then:
       # 离线分钟统计：开机 2 分钟后，只要没连上就记一分钟

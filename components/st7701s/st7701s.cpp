@@ -9,7 +9,13 @@ namespace esphome::st7701s {
 void ST7701S::setup() {
   this->spi_setup();
   this->write_init_sequence_();
+  if (!this->panel_start()) {
+    this->mark_failed();
+    return;
+  }
+}
 
+esp_lcd_rgb_panel_config_t ST7701S::build_rgb_config_() {
   esp_lcd_rgb_panel_config_t config{};
   config.flags.fb_in_psram = 1;
   config.bounce_buffer_size_px = this->width_ * 20;
@@ -35,15 +41,45 @@ void ST7701S::setup() {
   config.vsync_gpio_num = static_cast<gpio_num_t>(this->vsync_pin_->get_pin());
   config.de_gpio_num = static_cast<gpio_num_t>(this->de_pin_->get_pin());
   config.pclk_gpio_num = static_cast<gpio_num_t>(this->pclk_pin_->get_pin());
+  return config;
+}
+
+bool ST7701S::panel_start() {
+  if (this->handle_ != nullptr)
+    return true;
+  auto config = this->build_rgb_config_();
   esp_err_t err = esp_lcd_new_rgb_panel(&config, &this->handle_);
   if (err != ESP_OK) {
     esph_log_e(TAG, "lcd_new_rgb_panel failed: %s", esp_err_to_name(err));
-    this->mark_failed();
+    this->handle_ = nullptr;
+    return false;
+  }
+  err = esp_lcd_panel_reset(this->handle_);
+  if (err == ESP_OK)
+    err = esp_lcd_panel_init(this->handle_);
+  if (err != ESP_OK) {
+    esph_log_e(TAG, "lcd panel reset/init failed: %s", esp_err_to_name(err));
+    esp_lcd_panel_del(this->handle_);
+    this->handle_ = nullptr;
+    return false;
+  }
+  this->pclk_current_ = this->pclk_frequency_;
+  esph_log_i(TAG, "panel started");
+  return true;
+}
+
+void ST7701S::panel_stop() {
+  if (this->handle_ == nullptr)
+    return;
+  esp_err_t err = esp_lcd_panel_del(this->handle_);
+  if (err != ESP_OK) {
+    // 销毁失败时保持原样，宁可费电也不能让 handle 悬空
+    esph_log_e(TAG, "panel del failed: %s", esp_err_to_name(err));
     return;
   }
-  ESP_ERROR_CHECK(esp_lcd_panel_reset(this->handle_));
-  ESP_ERROR_CHECK(esp_lcd_panel_init(this->handle_));
-  this->pclk_current_ = this->pclk_frequency_;
+  this->handle_ = nullptr;
+  this->pclk_current_ = 0;
+  esph_log_i(TAG, "panel stopped (dma off, pm lock released)");
 }
 
 void ST7701S::update_pclk_frequency(uint32_t freq_hz) {
@@ -67,7 +103,9 @@ void ST7701S::loop() {
 
 void ST7701S::draw_pixels_at(int x_start, int y_start, int w, int h, const uint8_t *ptr, display::ColorOrder order,
                              display::ColorBitness bitness, bool big_endian, int x_offset, int y_offset, int x_pad) {
-  if (w <= 0 || h <= 0)
+  // 熄屏期间面板已被 panel_stop() 销毁，LVGL 暂停后不应再有绘制；
+  // 万一有（唤醒/熄屏竞态），直接丢弃，不能把数据写进悬空句柄。
+  if (w <= 0 || h <= 0 || this->handle_ == nullptr)
     return;
   // if color mapping is required, pass the buck.
   // note that endianness is not considered here - it is assumed to match!

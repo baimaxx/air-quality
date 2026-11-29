@@ -59,6 +59,13 @@ class ST7701S final : public display::Display,
   // 唤屏时调用：sleep-out(0x11) 后等 120ms 再 display-on(0x29)。
   // 必须和 panel_sleep_in() 成对使用。
   void panel_sleep_out();
+  // 熄屏时彻底停掉 RGB 扫描：销毁 RGB panel，释放 IDF 在面板生命周期内
+  // 持有的 ESP_PM_NO_LIGHT_SLEEP 锁，芯片才能进自动浅睡。面板本身仍
+  // sleep-in 供电、控制器配置保留。必须和 panel_start() 成对使用。
+  void panel_stop();
+  // 从 panel_stop() 重建 RGB panel（同一套引脚/时序，按 pclk_frequency_ 起步）。
+  // 面板仍在 sleep-in，重建后还要 panel_sleep_out() 才会显示。成功返回 true。
+  bool panel_start();
   void set_dimensions(uint16_t width, uint16_t height) {
     this->width_ = width;
     this->height_ = height;
@@ -90,6 +97,7 @@ class ST7701S final : public display::Display,
   void write_data_(uint8_t value);
   void write_sequence_(uint8_t cmd, size_t len, const uint8_t *bytes);
   void write_init_sequence_();
+  esp_lcd_rgb_panel_config_t build_rgb_config_();
 
   InternalGPIOPin *de_pin_{nullptr};
   InternalGPIOPin *pclk_pin_{nullptr};
