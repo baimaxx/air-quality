@@ -7,6 +7,15 @@
 
 namespace esphome::st7701s {
 
+// bounce buffer 行数必须是 640 的约数：驱动要求 fb_size % bb_size == 0
+// （614400 字节 ÷ (480×行数×2)）。20 行时唤醒分配成功率卡在临界点
+// （释放后最大块 18944 < 19200），降到 16 行后单块只需 15360。
+// 唤醒时按下面的顺序降级尝试，最后 0 行 = 不用 bounce buffer（无内部内存分配）。
+static constexpr int BOUNCE_LINES[] = {16, 8, 0};
+// 预留时每块多加的裕量：驱动在建 bounce buffer 之前会先分配 ~1KB 的
+// 结构体/通道/中断，会把释放出来的块切掉一部分，用裕量吸收。
+static constexpr size_t RESERVE_SLACK = 2048;
+
 void ST7701S::setup() {
   this->spi_setup();
   this->write_init_sequence_();
@@ -16,10 +25,10 @@ void ST7701S::setup() {
   }
 }
 
-esp_lcd_rgb_panel_config_t ST7701S::build_rgb_config_() {
+esp_lcd_rgb_panel_config_t ST7701S::build_rgb_config_(int bounce_lines) {
   esp_lcd_rgb_panel_config_t config{};
   config.flags.fb_in_psram = 1;
-  config.bounce_buffer_size_px = this->width_ * 20;
+  config.bounce_buffer_size_px = this->width_ * bounce_lines;
   config.num_fbs = 1;
   config.timings.h_res = this->width_;
   config.timings.v_res = this->height_;
@@ -49,28 +58,33 @@ bool ST7701S::panel_start() {
   if (this->handle_ != nullptr)
     return true;
   this->release_reserve_();
-  auto config = this->build_rgb_config_();
-  esp_err_t err = esp_lcd_new_rgb_panel(&config, &this->handle_);
-  if (err != ESP_OK) {
-    esph_log_e(TAG, "lcd_new_rgb_panel failed: %s", esp_err_to_name(err));
-    this->handle_ = nullptr;
-    // 失败也把预留抢回来，下一次重建还有机会
-    this->reserve_buffers_();
-    return false;
+  esph_log_i(TAG, "rebuild: internal dma free %u largest %u",
+             (unsigned) heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_DMA | MALLOC_CAP_8BIT),
+             (unsigned) heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_DMA | MALLOC_CAP_8BIT));
+  for (int bounce_lines : BOUNCE_LINES) {
+    auto config = this->build_rgb_config_(bounce_lines);
+    esp_err_t err = esp_lcd_new_rgb_panel(&config, &this->handle_);
+    if (err != ESP_OK) {
+      esph_log_e(TAG, "lcd_new_rgb_panel failed (bounce %d lines): %s", bounce_lines, esp_err_to_name(err));
+      this->handle_ = nullptr;
+      continue;
+    }
+    err = esp_lcd_panel_reset(this->handle_);
+    if (err == ESP_OK)
+      err = esp_lcd_panel_init(this->handle_);
+    if (err != ESP_OK) {
+      esph_log_e(TAG, "lcd panel reset/init failed (bounce %d lines): %s", bounce_lines, esp_err_to_name(err));
+      esp_lcd_panel_del(this->handle_);
+      this->handle_ = nullptr;
+      continue;
+    }
+    this->pclk_current_ = this->pclk_frequency_;
+    esph_log_i(TAG, "panel started (bounce %d lines)", bounce_lines);
+    return true;
   }
-  err = esp_lcd_panel_reset(this->handle_);
-  if (err == ESP_OK)
-    err = esp_lcd_panel_init(this->handle_);
-  if (err != ESP_OK) {
-    esph_log_e(TAG, "lcd panel reset/init failed: %s", esp_err_to_name(err));
-    esp_lcd_panel_del(this->handle_);
-    this->handle_ = nullptr;
-    this->reserve_buffers_();
-    return false;
-  }
-  this->pclk_current_ = this->pclk_frequency_;
-  esph_log_i(TAG, "panel started");
-  return true;
+  // 全部降级都失败：把预留抢回来，下次唤醒再试
+  this->reserve_buffers_();
+  return false;
 }
 
 void ST7701S::panel_stop() {
@@ -89,13 +103,14 @@ void ST7701S::panel_stop() {
 }
 
 void ST7701S::reserve_buffers_() {
-  const size_t bb_size = this->width_ * 20 * 2;  // 与 config.bounce_buffer_size_px 一致（2 字节/像素）
+  const size_t bb_size = this->width_ * BOUNCE_LINES[0] * 2 + RESERVE_SLACK;
   for (auto &buf : this->bb_reserve_) {
     if (buf == nullptr)
       buf = heap_caps_aligned_calloc(64, 1, bb_size, MALLOC_CAP_INTERNAL | MALLOC_CAP_DMA | MALLOC_CAP_8BIT);
   }
-  ESP_LOGI(TAG, "bb reserve %s/%s, internal dma free %u largest %u",
+  ESP_LOGI(TAG, "bb reserve %s/%s (%u bytes each), internal dma free %u largest %u",
            this->bb_reserve_[0] != nullptr ? "ok" : "FAIL", this->bb_reserve_[1] != nullptr ? "ok" : "FAIL",
+           (unsigned) bb_size,
            (unsigned) heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_DMA | MALLOC_CAP_8BIT),
            (unsigned) heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_DMA | MALLOC_CAP_8BIT));
 }

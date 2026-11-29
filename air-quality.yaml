@@ -112,7 +112,7 @@ esphome:
 
 # 本地覆盖的 st7701s 组件。相对内置版改了四处：
 #   1. loop() 不再每轮 restart，避免周期性打断 RGB DMA 导致画面上下跳动
-#   2. bounce buffer 20 行（内置 10 行），减少 PSRAM 读取的碎块
+#   2. bounce buffer 16 行（内置 10 行；行数须为 640 的约数，唤醒时可降级 8/0）
 #   3. 新增 update_pclk_frequency()（保留备用）与 panel_sleep_in/out()
 #   4. 新增 panel_stop()/panel_start()：熄屏销毁 RGB 面板释放 PM 锁，
 #      让芯片能进自动浅睡；唤醒按同一套引脚/时序重建
