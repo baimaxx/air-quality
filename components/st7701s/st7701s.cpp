@@ -8,15 +8,12 @@
 namespace esphome::st7701s {
 
 // bounce buffer 行数必须是 640 的约数：驱动要求 fb_size % bb_size == 0
-// （614400 字节 ÷ (480×行数×2)）。10 行 = ESPHome 内置默认，两个 bounce 只要
-// 2×(9600+4) ≈ 19.2K；唤醒时池里一般有一个 30K 左右的空闲块，稳够。
-// 16 行两个要 30728 字节，实测唤醒池最大块 30720，差 8 字节永远差一点；
-// 20 行更不可能（TLSF GoodFit 对 >16K 请求按 512B 档位向上取整，19200→19456）。
-// 唤醒时按下面的顺序降级尝试，最后 0 行 = 不用 bounce buffer（无内部内存分配）。
-static constexpr int BOUNCE_LINES[] = {10, 8, 0};
-// 预留时在 bounce 字节之上多留 2KB 吸收驱动建面板前的 ~1KB 分配，并把结果
-// 向上取整到 512 字节，保证预留请求本身不会踩 TLSF 的档位取整。
-static constexpr size_t RESERVE_SLACK = 2048;
+// （614400 字节 ÷ (480×行数×2)）。驱动在内部 DMA 内存里分配两块，唤醒重建
+// 面板时必须有这么两块连续空闲块，否则降级：行数越少内存要求越低。
+// 最后 0 行 = 不用 bounce buffer（无内部内存分配，画面撕裂/滚动风险）。
+static constexpr int BOUNCE_LINES[] = {10, 8, 5, 4, 0};
+// 熄屏时按同样顺序尝试预占一对内存，请求参数与驱动完全一致（见 reserve_buffers_）
+static constexpr int RESERVE_LINES[] = {10, 8, 5, 4};
 
 void ST7701S::setup() {
   this->spi_setup();
@@ -105,15 +102,24 @@ void ST7701S::panel_stop() {
 }
 
 void ST7701S::reserve_buffers_() {
-  // 9600+2048 向上取整到 512 → 11776，避免预留请求自己触发 GoodFit 取整
-  const size_t bb_size = (this->width_ * BOUNCE_LINES[0] * 2 + RESERVE_SLACK + 511) & ~static_cast<size_t>(511);
-  for (auto &buf : this->bb_reserve_) {
-    if (buf == nullptr)
-      buf = heap_caps_aligned_calloc(64, 1, bb_size, MALLOC_CAP_INTERNAL | MALLOC_CAP_DMA | MALLOC_CAP_8BIT);
+  // 请求参数与驱动保持一致：heap_caps_aligned_calloc(int_mem_align=4, 1, 480×行数×2)。
+  // TLSF 对两个请求做同样的尺寸取整，唤醒释放后驱动能原样拿回这两块。
+  // 放不下两块就整体降一档，保证预占的是一对可用块而不是半对。
+  for (int lines : RESERVE_LINES) {
+    this->release_reserve_();
+    const size_t bytes = this->width_ * lines * 2;
+    for (auto &buf : this->bb_reserve_)
+      buf = heap_caps_aligned_calloc(4, 1, bytes, MALLOC_CAP_INTERNAL | MALLOC_CAP_DMA | MALLOC_CAP_8BIT);
+    if (this->bb_reserve_[0] != nullptr && this->bb_reserve_[1] != nullptr) {
+      ESP_LOGI(TAG, "bb reserve ok (%d lines, %u bytes each), internal dma free %u largest %u", lines,
+               (unsigned) bytes,
+               (unsigned) heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_DMA | MALLOC_CAP_8BIT),
+               (unsigned) heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_DMA | MALLOC_CAP_8BIT));
+      return;
+    }
   }
-  ESP_LOGI(TAG, "bb reserve %s/%s (%u bytes each), internal dma free %u largest %u",
-           this->bb_reserve_[0] != nullptr ? "ok" : "FAIL", this->bb_reserve_[1] != nullptr ? "ok" : "FAIL",
-           (unsigned) bb_size,
+  this->release_reserve_();
+  ESP_LOGW(TAG, "bb reserve FAIL, internal dma free %u largest %u",
            (unsigned) heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_DMA | MALLOC_CAP_8BIT),
            (unsigned) heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_DMA | MALLOC_CAP_8BIT));
 }
