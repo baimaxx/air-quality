@@ -31,8 +31,8 @@ void PMHold::setup() {
 void PMHold::arm_touch_wake_() {
   if (this->touch_int_gpio_ < 0 || this->touch_wake_armed_)
     return;
-  this->touch_wake_armed_ =
-      gpio_wakeup_enable(static_cast<gpio_num_t>(this->touch_int_gpio_), GPIO_INTR_LOW_LEVEL) == ESP_OK;
+  gpio_int_type_t level = this->touch_wake_high_ ? GPIO_INTR_HIGH_LEVEL : GPIO_INTR_LOW_LEVEL;
+  this->touch_wake_armed_ = gpio_wakeup_enable(static_cast<gpio_num_t>(this->touch_int_gpio_), level) == ESP_OK;
   this->touch_wake_fired_ = false;
 }
 
@@ -46,10 +46,11 @@ void PMHold::disarm_touch_wake_() {
 void PMHold::loop() {
   if (this->touch_int_gpio_ < 0 || this->held_ || !this->touch_wake_armed_)
     return;
-  // 电平判定而不是查唤醒原因：INT 低 = 有未读触摸，触发后由脚本读 0x814E
-  // 清掉；INT 回高前不重复触发，回高后自然恢复，不依赖唤醒原因寄存器的时序
-  bool low = gpio_get_level(static_cast<gpio_num_t>(this->touch_int_gpio_)) == 0;
-  if (!low) {
+  // 电平判定而不是查唤醒原因：INT 处于"有事件"电平（普通模式触摸为低、
+  // 手势模式双击为高）时触发一次，脚本读掉状态后电平恢复；恢复前不重复
+  // 触发。INT 长时间停在事件电平说明信号异常，关掉唤醒保住浅睡
+  bool active = gpio_get_level(static_cast<gpio_num_t>(this->touch_int_gpio_)) == (this->touch_wake_high_ ? 1 : 0);
+  if (!active) {
     this->touch_wake_fired_ = false;
     return;
   }
@@ -60,7 +61,7 @@ void PMHold::loop() {
     return;
   }
   if (millis() - this->touch_low_since_ > TOUCH_STUCK_LOW_MS) {
-    ESP_LOGW(TAG, "touch INT stuck low, gpio wake disabled until next sleep");
+    ESP_LOGW(TAG, "touch INT stuck at wake level, gpio wake disabled until next sleep");
     this->disarm_touch_wake_();
   }
 }

@@ -1,0 +1,173 @@
+#include "gt911_power.h"
+
+#ifdef USE_ESP32
+
+#include <cstring>
+
+#include "esphome/core/hal.h"
+#include "esphome/core/log.h"
+#include "driver/gpio.h"
+
+namespace esphome::gt911_power {
+
+static const char *const TAG = "gt911_pwr";
+
+static constexpr uint16_t CONFIG_REG = 0x8047;
+static constexpr size_t CONFIG_LEN = 186;   // 0x8047 ~ 0x8100
+static constexpr size_t CONFIG_SUM_IDX = 184;  // 0x80FF
+static constexpr size_t IDX_VERSION = 0;
+static constexpr size_t IDX_GESTURE_CTRL = 0x8074 - CONFIG_REG;  // 双击间隔
+static constexpr size_t IDX_GESTURE_SW1 = 0x8075 - CONFIG_REG;
+static constexpr size_t IDX_GESTURE_SW2 = 0x8076 - CONFIG_REG;
+static constexpr size_t IDX_LOW_POWER = 0x8055 - CONFIG_REG;
+static constexpr size_t IDX_MODULE_SW1 = 0x804D - CONFIG_REG;
+static constexpr size_t IDX_MODULE_SW2 = 0x804E - CONFIG_REG;
+static constexpr size_t IDX_REFRESH = 0x8056 - CONFIG_REG;
+
+static constexpr uint8_t GESTURE_SW_DOUBLE_TAP = 0x02;
+
+bool GT911Power::read_reg_(uint16_t reg, uint8_t *data, size_t len) {
+  uint8_t addr[2] = {static_cast<uint8_t>(reg >> 8), static_cast<uint8_t>(reg & 0xFF)};
+  return this->write(addr, 2) == i2c::ERROR_OK && this->read(data, len) == i2c::ERROR_OK;
+}
+
+bool GT911Power::write_reg_(uint16_t reg, uint8_t value) {
+  uint8_t buf[3] = {static_cast<uint8_t>(reg >> 8), static_cast<uint8_t>(reg & 0xFF), value};
+  return this->write(buf, 3) == i2c::ERROR_OK;
+}
+
+bool GT911Power::read_config_(uint8_t *buf) { return this->read_reg_(CONFIG_REG, buf, CONFIG_LEN); }
+
+bool GT911Power::write_config_(uint8_t *buf) {
+  // 版本号必须递增芯片才会把新配置写进 NVM（否则 reset 后手势开关会丢），
+  // 数据手册约定版本 'A'~'Z'；其它值按 +1 处理，0xFF 回绕到 1
+  uint8_t ver = buf[IDX_VERSION];
+  if (ver >= 'A' && ver < 'Z') {
+    buf[IDX_VERSION] = ver + 1;
+  } else if (ver == 'Z') {
+    buf[IDX_VERSION] = 'A';
+  } else {
+    buf[IDX_VERSION] = ver == 0xFF ? 1 : ver + 1;
+  }
+  uint8_t sum = 0;
+  for (size_t i = 0; i < CONFIG_SUM_IDX; i++)
+    sum += buf[i];
+  buf[CONFIG_SUM_IDX] = static_cast<uint8_t>(~sum + 1);
+
+  uint8_t payload[2 + CONFIG_LEN];
+  payload[0] = static_cast<uint8_t>(CONFIG_REG >> 8);
+  payload[1] = static_cast<uint8_t>(CONFIG_REG & 0xFF);
+  memcpy(payload + 2, buf, CONFIG_LEN);
+  return this->write(payload, sizeof(payload)) == i2c::ERROR_OK;
+}
+
+bool GT911Power::reset_chip_() {
+  if (this->int_gpio_ < 0 || this->reset_pin_ == nullptr)
+    return false;
+  auto gpio = static_cast<gpio_num_t>(this->int_gpio_);
+  // GT911 上电/复位期间靠 INT 电平选 I2C 地址：拉低 = 0x5D，与驱动初始化一致
+  gpio_set_direction(gpio, GPIO_MODE_OUTPUT);
+  gpio_set_level(gpio, 0);
+  this->reset_pin_->digital_write(false);
+  delay(10);
+  this->reset_pin_->digital_write(true);
+  delay(30);
+  gpio_set_direction(gpio, GPIO_MODE_INPUT);
+  // 等芯片启动：产品 ID 读到 ACK 即认为就绪
+  uint8_t id[4];
+  for (int i = 0; i < 10; i++) {
+    if (this->read_reg_(0x8140, id, 4))
+      return true;
+    delay(10);
+  }
+  return false;
+}
+
+bool GT911Power::enter_gesture() {
+  if (this->in_gesture_)
+    return true;
+  if (this->int_gpio_ < 0 || this->reset_pin_ == nullptr)
+    return false;
+
+  // 每次入睡都读一遍配置：唤醒时的 reset 会重新载入 NVM 配置，
+  // 万一上次没写成功（或换了芯片），这里能自愈
+  uint8_t cfg[CONFIG_LEN];
+  if (!this->read_config_(cfg)) {
+    ESP_LOGW(TAG, "config read failed, keep normal touch wake");
+    return false;
+  }
+  // 只开双击唤醒：其它手势（滑动/写字）关掉，行为可预测
+  bool changed = false;
+  if (cfg[IDX_GESTURE_SW1] != 0x00) {
+    cfg[IDX_GESTURE_SW1] = 0x00;
+    changed = true;
+  }
+  if (cfg[IDX_GESTURE_SW2] != GESTURE_SW_DOUBLE_TAP) {
+    cfg[IDX_GESTURE_SW2] = GESTURE_SW_DOUBLE_TAP;
+    changed = true;
+  }
+  // 双击间隔 0 = 芯片默认 1.5s，比出厂常见的 300ms 宽容；保留 bit7 增益位
+  if ((cfg[IDX_GESTURE_CTRL] & 0x7F) != 0) {
+    cfg[IDX_GESTURE_CTRL] &= 0x80;
+    changed = true;
+  }
+  if (changed) {
+    ESP_LOGI(TAG, "cfg before patch: ver=%u msw1=%02X msw2=%02X lpctl=%02X refresh=%02X",
+             (unsigned) cfg[IDX_VERSION], (unsigned) cfg[IDX_MODULE_SW1], (unsigned) cfg[IDX_MODULE_SW2],
+             (unsigned) cfg[IDX_LOW_POWER], (unsigned) cfg[IDX_REFRESH]);
+    if (!this->write_config_(cfg)) {
+      ESP_LOGW(TAG, "gesture config write failed, keep normal touch wake");
+      return false;
+    }
+    delay(10);
+    // 回读确认真的写进去了，避免"以为进了手势模式、实际双击无效"
+    uint8_t check[CONFIG_LEN];
+    if (!this->read_config_(check) || check[IDX_GESTURE_SW2] != GESTURE_SW_DOUBLE_TAP ||
+        check[IDX_GESTURE_SW1] != 0x00) {
+      ESP_LOGW(TAG, "gesture config verify failed, keep normal touch wake");
+      return false;
+    }
+    ESP_LOGI(TAG, "gesture config committed (new ver=%u)", (unsigned) check[IDX_VERSION]);
+    this->write_reg_(0x8040, 0x00);
+  }
+
+  // 命令 8 > 0x07：必须先写 0x8046 再写 0x8040
+  if (!this->write_reg_(0x8046, 0x08) || !this->write_reg_(0x8040, 0x08)) {
+    ESP_LOGW(TAG, "gesture command failed, keep normal touch wake");
+    return false;
+  }
+  this->gesture_sent_ = true;
+  delay(20);
+  // 手势模式空闲时 INT 应为低；仍为高说明没切过去，按普通模式唤醒处理。
+  // 注意：即使这里判失败，退出路径也会 reset 一次，防止芯片其实已进手势模式
+  if (gpio_get_level(static_cast<gpio_num_t>(this->int_gpio_)) != 0) {
+    ESP_LOGW(TAG, "gesture mode not confirmed (INT high), fallback to normal wake");
+    return false;
+  }
+  this->in_gesture_ = true;
+  ESP_LOGI(TAG, "gesture mode on (double-tap to wake)");
+  return true;
+}
+
+void GT911Power::exit_gesture() {
+  if (!this->gesture_sent_)
+    return;
+  if (!this->reset_chip_()) {
+    // 保持 gesture_sent_，下次唤醒/入睡再试，避免芯片残留在手势模式
+    ESP_LOGE(TAG, "reset after gesture failed, will retry next wake");
+    return;
+  }
+  this->gesture_sent_ = false;
+  this->in_gesture_ = false;
+  ESP_LOGI(TAG, "gesture mode off (chip back to normal)");
+}
+
+void GT911Power::dump_config() {
+  ESP_LOGCONFIG(TAG, "GT911 gesture power");
+  ESP_LOGCONFIG(TAG, "  INT gpio: %d", this->int_gpio_);
+  LOG_PIN("  Reset pin: ", this->reset_pin_);
+}
+
+}  // namespace esphome::gt911_power
+
+#endif

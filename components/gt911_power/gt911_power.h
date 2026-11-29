@@ -1,0 +1,47 @@
+#pragma once
+
+#ifdef USE_ESP32
+
+#include "esphome/core/component.h"
+#include "esphome/core/gpio.h"
+#include "esphome/components/i2c/i2c.h"
+
+namespace esphome::gt911_power {
+
+// 熄屏省电：把 GT911 切到 Gesture 模式（双击时 INT 出高电平唤醒 Host）。
+// Gesture 模式的扫描比 Normal/Green 省得多，代价是普通点按不再产生触摸数据，
+// 只能双击唤醒（已确认可接受）。进模式前把双击开关写进芯片配置（NVM），
+// 这样每次唤醒 reset 回正常模式后配置仍在；写配置是幂等的，只在本机固件
+// 第一次熄屏时发生一次。
+//
+// 与 ESPHome 内置 gt911 驱动共存：INT(GPIO) 在 reset 期间由本组件临时驱动为
+// 输出低电平（GT911 靠这个选 0x5D 地址），reset 完成后交回输入；驱动的
+// 中断服务和校准状态不受影响。
+class GT911Power : public Component, public i2c::I2CDevice {
+ public:
+  void dump_config() override;
+
+  void set_int_gpio(int gpio) { this->int_gpio_ = gpio; }
+  void set_reset_pin(GPIOPin *pin) { this->reset_pin_ = pin; }
+
+  // 返回 true 表示芯片确认已进入手势模式（空闲时 INT 为低），
+  // false 时上层应回退到普通模式唤醒（INT 低电平 + 0x814E 轮询）
+  bool enter_gesture();
+  void exit_gesture();
+
+ protected:
+  bool read_reg_(uint16_t reg, uint8_t *data, size_t len);
+  bool write_reg_(uint16_t reg, uint8_t value);
+  bool read_config_(uint8_t *buf);
+  bool write_config_(uint8_t *buf);
+  bool reset_chip_();
+
+  int int_gpio_{-1};
+  GPIOPin *reset_pin_{nullptr};
+  bool gesture_sent_{false};
+  bool in_gesture_{false};
+};
+
+}  // namespace esphome::gt911_power
+
+#endif
