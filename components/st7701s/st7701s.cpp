@@ -105,7 +105,7 @@ void ST7701S::panel_stop() {
 }
 
 void ST7701S::reserve_buffers_() {
-  // 9600+2048 向上取整到 512 → 12288，避免预留请求自己触发 GoodFit 取整
+  // 9600+2048 向上取整到 512 → 11776，避免预留请求自己触发 GoodFit 取整
   const size_t bb_size = (this->width_ * BOUNCE_LINES[0] * 2 + RESERVE_SLACK + 511) & ~static_cast<size_t>(511);
   for (auto &buf : this->bb_reserve_) {
     if (buf == nullptr)
