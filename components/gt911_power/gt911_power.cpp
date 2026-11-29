@@ -15,7 +15,6 @@ static const char *const TAG = "gt911_pwr";
 static constexpr uint16_t CONFIG_REG = 0x8047;
 static constexpr size_t CONFIG_LEN = 186;   // 0x8047 ~ 0x8100
 static constexpr size_t CONFIG_SUM_IDX = 184;  // 0x80FF
-static constexpr size_t CONFIG_FRESH_IDX = 185;  // 0x8100
 static constexpr size_t IDX_VERSION = 0;
 static constexpr size_t IDX_GESTURE_CTRL = 0x8074 - CONFIG_REG;  // 双击间隔
 static constexpr size_t IDX_GESTURE_SW1 = 0x8075 - CONFIG_REG;
@@ -41,9 +40,24 @@ bool GT911Power::write_reg_(uint16_t reg, uint8_t value) {
 
 bool GT911Power::read_config_(uint8_t *buf) { return this->read_reg_(CONFIG_REG, buf, CONFIG_LEN); }
 
+// 分辨率字段（0x8048..0x804B）为 0 说明配置区不可信：可能是芯片在
+// Reset/Gesture 等不映射配置区的状态，或 NVM 已损坏。这种数据绝不能写回，
+// 否则会把 0 分辨率等垃圾写进芯片，触摸坐标异常（点不动/乱滚）
+static bool config_sane(const uint8_t *cfg) {
+  uint16_t x = cfg[1] | (static_cast<uint16_t>(cfg[2]) << 8);
+  uint16_t y = cfg[3] | (static_cast<uint16_t>(cfg[4]) << 8);
+  return x >= 100 && y >= 100;
+}
+
 bool GT911Power::write_config_(uint8_t *buf) {
-  // 版本号必须递增芯片才会把新配置写进 NVM（否则 reset 后手势开关会丢），
-  // 数据手册约定版本 'A'~'Z'；其它值按 +1 处理，0xFF 回绕到 1
+  if (!config_sane(buf)) {
+    ESP_LOGE(TAG, "refuse to write invalid config");
+    return false;
+  }
+  // 版本号递增，芯片才会把新数据当成新版本接纳；'A'~'Z'，其它值按 +1
+  // 不置 Config_Fresh(0x8100)：只改本次运行的 RAM 配置，不写 NVM ——
+  // NVM 被写坏后芯片会带着 0 分辨率启动，触摸坐标全乱（点不动/乱滚）。
+  // 手势配置只在熄屏期间需要，唤醒 reset 后恢复出厂配置正好。
   uint8_t ver = buf[IDX_VERSION];
   if (ver >= 'A' && ver < 'Z') {
     buf[IDX_VERSION] = ver + 1;
@@ -56,9 +70,6 @@ bool GT911Power::write_config_(uint8_t *buf) {
   for (size_t i = 0; i < CONFIG_SUM_IDX; i++)
     sum += buf[i];
   buf[CONFIG_SUM_IDX] = static_cast<uint8_t>(~sum + 1);
-  // 手册 4.4：改配置区必须同时把 Config_Fresh(0x8100) 置 1，
-  // 否则整次修改无效（芯片不采纳，reset 后又回旧版本）
-  buf[CONFIG_FRESH_IDX] = 1;
 
   uint8_t payload[2 + CONFIG_LEN];
   payload[0] = static_cast<uint8_t>(CONFIG_REG >> 8);
@@ -107,11 +118,20 @@ bool GT911Power::enter_gesture() {
     return false;
 
   // 每次入睡都读一遍配置：唤醒时的 reset 会重新载入 NVM 配置，
-  // 万一上次没写成功（或换了芯片），这里能自愈
+  // 万一上次没写成功（或换了芯片），这里能自愈。
+  // 读回不可信（失败或分辨率全 0）时先复位芯片再读一次：芯片在
+  // Reset/Gesture 等状态下配置区不映射，此时把 0 写回去会毁掉触摸配置
   uint8_t cfg[CONFIG_LEN];
-  if (!this->read_config_(cfg)) {
-    ESP_LOGW(TAG, "config read failed, keep normal touch wake");
-    return false;
+  if (!this->read_config_(cfg) || !config_sane(cfg)) {
+    ESP_LOGW(TAG, "config read invalid (first try), reset chip and retry");
+    if (this->reset_chip_()) {
+      this->gesture_sent_ = false;
+      this->in_gesture_ = false;
+    }
+    if (!this->read_config_(cfg) || !config_sane(cfg)) {
+      ESP_LOGE(TAG, "config still invalid after reset, keep normal touch wake");
+      return false;
+    }
   }
   // 只开双击唤醒：其它手势（滑动/写字）关掉，行为可预测
   bool changed = false;
@@ -129,9 +149,10 @@ bool GT911Power::enter_gesture() {
     changed = true;
   }
   if (changed) {
-    ESP_LOGI(TAG, "cfg before patch: ver=%u msw1=%02X msw2=%02X lpctl=%02X refresh=%02X",
+    ESP_LOGI(TAG, "cfg before patch: ver=%u msw1=%02X msw2=%02X lpctl=%02X refresh=%02X res=%ux%u",
              (unsigned) cfg[IDX_VERSION], (unsigned) cfg[IDX_MODULE_SW1], (unsigned) cfg[IDX_MODULE_SW2],
-             (unsigned) cfg[IDX_LOW_POWER], (unsigned) cfg[IDX_REFRESH]);
+             (unsigned) cfg[IDX_LOW_POWER], (unsigned) cfg[IDX_REFRESH],
+             (unsigned) (cfg[1] | (cfg[2] << 8)), (unsigned) (cfg[3] | (cfg[4] << 8)));
     if (!this->write_config_(cfg)) {
       ESP_LOGW(TAG, "gesture config write failed, keep normal touch wake");
       return false;
