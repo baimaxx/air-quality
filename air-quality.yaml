@@ -21,6 +21,8 @@
 esphome:
   name: air-quality
   friendly_name: Air Quality Monitor
+  includes:
+    - dns_fallback.h
   on_boot:
     # 注意：这里必须是 -100，不能提到 800。
     # globals 组件的 setup 优先级是 29，从 NVS 读回旧值就发生在 setup 里。
@@ -197,6 +199,10 @@ wifi:
   power_save_mode: HIGH
   # 开机跳过全信道扫描，直连已存 SSID，省掉几秒的搜网高功率
   fast_connect: true
+  # DHCP 不给 DNS 时（如 Windows 移动热点）连上后补公共解析器；
+  # 家里路由器正常下发 DNS 就不动作，换网不用改配置
+  on_connect:
+    - lambda: ensure_dns_fallback();
   # 每次掉线记一笔（含被 AP 拒绝后重连成功的情况），存 NVS
   on_disconnect:
     - lambda: |-
