@@ -134,7 +134,7 @@ external_components:
   - source:
       type: local
       path: components
-    components: [st7701s, pm_hold, gt911_power]
+    components: [st7701s, pm_hold]
 
 esp32:
   board: esp32-s3-devkitc-1
@@ -167,24 +167,11 @@ power_management:
 # CPU 高频锁：亮屏持有（240MHz 渲染），熄屏释放（降频+浅睡）
 pm_hold:
   id: pm_hold_cmp
-  # 浅睡期间的触摸唤醒：GT911 触摸时 INT(GPIO16) 保持低电平，用 GPIO 电平
-  # 唤醒立即响应（熄屏切手势模式后改成双击、高电平，见 gt911_power）。
-  # 号码必须与 touchscreen.gt911 的 interrupt_pin 一致
+  # 浅睡期间的触摸唤醒：GT911 触摸时 INT(GPIO16) 拉低，用 GPIO 低电平
+  # 唤醒立即响应。号码必须与 touchscreen.gt911 的 interrupt_pin 一致
   touch_int_gpio: 16
   on_wake:
     - script.execute: touch_check
-
-# GT911 熄屏省电：熄屏时切到双击手势唤醒（Gesture 模式），比 Normal/Green
-# 省电一个量级；入睡前把"只开双击"的配置写进芯片（幂等，仅首次），
-# 唤醒后 reset 回正常触摸模式。任何一步失败都退回普通触摸唤醒
-# （INT 低电平唤醒），功能不丢
-gt911_power:
-  id: gt911_pm
-  int_gpio: 16
-  reset_pin:
-    pca9554: exio
-    number: 1
-    allow_other_uses: true
 
 logger:
   level: INFO
@@ -488,12 +475,10 @@ script:
                       id(g_screen_log) = s;
                   - lvgl.pause:
                   - lambda: |-
-                      // 切 GT911 手势模式：双击唤醒，空闲电流比 Normal/Green
-                      // 低一个量级；失败自动按普通模式（INT 低电平）唤醒
-                      // 先关触摸中断：切模式时 INT 会跳变，别让驱动收到假触摸
+                      // 普通模式触摸唤醒：无触摸后 GT911 自动降入 Green 低功耗
+                      // 扫描，点按产生 INT 低电平唤醒（pm_hold 按低电平武装）。
+                      // 先关触摸中断：入睡期间 INT 会跳变，别让驱动收到假触摸
                       id(pm_hold_cmp)->disable_touch_irq();
-                      bool gesture = id(gt911_pm)->enter_gesture();
-                      id(pm_hold_cmp)->set_touch_wake_high(gesture);
                       id(lcd)->panel_stop();
                       id(pm_hold_cmp)->cpu_sleep();
             - script.stop: screen_wake
@@ -512,23 +497,9 @@ script:
                 // 重建失败（内部 DMA 内存不够）就保持睡着：不开背光、状态不动，
                 // 等下次触摸再重试（st7701s 熄屏时预留了 bounce buffer 内存）
                 id(pm_hold_cmp)->cpu_awake();
-                // 手势模式唤醒后 reset 回正常触摸模式（约 50ms）；没进过手势则跳过。
-                // 复位失败就别恢复触摸中断、保持熄屏等下次再试，否则手势数据会被
-                // 当成触摸，表现为点不动或坐标漂移
-                if (!id(gt911_pm)->exit_gesture()) {
-                  ESP_LOGE("wakeperf", "gt911 not restored to normal, stay asleep");
-                  bool gesture = id(gt911_pm)->enter_gesture();
-                  id(pm_hold_cmp)->set_touch_wake_high(gesture);
-                  id(pm_hold_cmp)->cpu_sleep();
-                  id(g_wake_fail) = true;
-                  return;
-                }
                 uint32_t t0 = millis();
                 if (!id(lcd)->panel_start()) {
                   ESP_LOGE("wakeperf", "panel rebuild failed after %ums, stay asleep", (unsigned) (millis() - t0));
-                  // 芯片在唤醒时已被 reset 回正常模式，重新切回手势模式再睡
-                  bool gesture = id(gt911_pm)->enter_gesture();
-                  id(pm_hold_cmp)->set_touch_wake_high(gesture);
                   id(pm_hold_cmp)->cpu_sleep();
                   id(g_wake_fail) = true;
                   return;
@@ -600,14 +571,11 @@ script:
             - lvgl.pause:
             - lambda: |-
                 id(pm_hold_cmp)->disable_touch_irq();
-                bool gesture = id(gt911_pm)->enter_gesture();
-                id(pm_hold_cmp)->set_touch_wake_high(gesture);
                 id(lcd)->panel_stop();
                 id(pm_hold_cmp)->cpu_sleep();
 
-  # 熄屏期间的触摸检查：静息时靠 pm_hold 的 GPIO 电平唤醒（见 pm_hold 配置），
-  # 本脚本由 GPIO 唤醒触发（不做定时轮询兜底）。先读手势寄存器 0x814B
-  # （双击休眠唤醒），再读普通触摸状态 0x814E（引脚没进手势模式时）。
+  # 熄屏期间的触摸检查：静息时靠 pm_hold 的 GPIO 低电平唤醒（见 pm_hold 配置），
+  # 本脚本由唤醒触发（不做定时轮询兜底）。读 GT911 触摸状态寄存器 0x814E，
   # 状态被立即清掉，点亮那一下不会顺带触发界面控件。
   - id: touch_check
     mode: single
@@ -617,28 +585,15 @@ script:
             lambda: |-
               if (!id(g_asleep)) return false;
               bool hit = false;
-              if (id(pm_hold_cmp)->get_touch_wake_high()) {
-                // Gesture 模式：0x814B 为手势类型，双击=0xCC（只开了双击）。
-                // 读到就写 0 清掉（手册 7.1），否则 INT 停在事件电平会反复唤醒
-                uint8_t reg[2] = {0x81, 0x4B};
-                uint8_t gesture = 0;
-                if ((int) id(i2c_bus)->write(0x5D, reg, 2) == 0 &&
-                    (int) id(i2c_bus)->read(0x5D, &gesture, 1) == 0 && gesture != 0) {
-                  hit = true;
-                  uint8_t clr[3] = {0x81, 0x4B, 0x00};
-                  id(i2c_bus)->write(0x5D, clr, 3);
-                }
-              } else {
-                // 普通模式：触摸状态寄存器 0x814E bit7 = 有数据；
-                // 读掉并清零，否则 INT 一直停在低电平
-                uint8_t reg[2] = {0x81, 0x4E};
-                uint8_t status = 0;
-                if ((int) id(i2c_bus)->write(0x5D, reg, 2) == 0 &&
-                    (int) id(i2c_bus)->read(0x5D, &status, 1) == 0 && (status & 0x80) != 0) {
-                  hit = true;
-                  uint8_t clr[3] = {0x81, 0x4E, 0x00};
-                  id(i2c_bus)->write(0x5D, clr, 3);
-                }
+              // 触摸状态寄存器 0x814E bit7 = 有数据；
+              // 读掉并清零，否则 INT 一直停在低电平
+              uint8_t reg[2] = {0x81, 0x4E};
+              uint8_t status = 0;
+              if ((int) id(i2c_bus)->write(0x5D, reg, 2) == 0 &&
+                  (int) id(i2c_bus)->read(0x5D, &status, 1) == 0 && (status & 0x80) != 0) {
+                hit = true;
+                uint8_t clr[3] = {0x81, 0x4E, 0x00};
+                id(i2c_bus)->write(0x5D, clr, 3);
               }
               // 低电不亮屏，但状态已经读掉，浅睡不会因此反复醒
               return hit && !id(g_lowbat);
@@ -820,8 +775,6 @@ touchscreen:
     reset_pin:
       pca9554: exio
       number: 1
-      # 熄屏手势模式切换（gt911_power）也会动这根复位线
-      allow_other_uses: true
     # 息屏后碰一下也能点亮；亮着时只续期，不重复调用 turn_on
     on_touch:
       - lambda: id(g_active_ms) = millis();
@@ -2496,9 +2449,6 @@ interval:
             lv_obj_set_style_border_color(id(trend_state), bd, 0);
           }
 
-  # 熄屏期间每秒兜底读一次 GT911 状态寄存器（0x814E）：主路径是 pm_hold 的
-  # GPIO 电平唤醒，这里只防 INT 唤醒失效或卡低保护关闭后摸不亮。
-  # 不做定时轮询兜底：熄屏只靠 GPIO 电平唤醒（见 pm_hold / touch_check）
   # 测试分支：每 10 分钟把 esp_pm 的锁状态打到串口，用来确认浅睡没被别的
   # 组件卡住（USB 接电脑时浅睡本身会被禁用，属预期，看锁列表即可）
   - interval: 10min

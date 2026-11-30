@@ -28,10 +28,6 @@ class PMHold : public Component {
   // 号码必须与 touchscreen.gt911 的 interrupt_pin 一致；这里不声明成
   // ESPHome 引脚，避免同一个脚被两个引脚实例重复配置
   void set_touch_int_gpio(int gpio) { this->touch_int_gpio_ = gpio; }
-  // GT911 正常模式空闲 INT 为高、触摸拉低；Gesture 模式空闲为低、双击拉高。
-  // 熄屏前切到手势模式时置 true，否则保持 false
-  void set_touch_wake_high(bool high) { this->touch_wake_high_ = high; }
-  bool get_touch_wake_high() const { return this->touch_wake_high_; }
   Trigger<> *get_touch_wake_trigger() { return &this->touch_wake_trigger_; }
 
   void cpu_awake();
@@ -50,7 +46,6 @@ class PMHold : public Component {
   esp_pm_lock_handle_t cpu_lock_{nullptr};
   bool held_{false};
   int touch_int_gpio_{-1};
-  bool touch_wake_high_{false};
   bool touch_wake_armed_{false};
   bool touch_wake_fired_{false};
   bool gpio_cause_handled_{false};
