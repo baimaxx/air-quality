@@ -82,13 +82,15 @@ bool GT911Power::reset_chip_() {
   if (this->int_gpio_ < 0 || this->reset_pin_ == nullptr)
     return false;
   auto gpio = static_cast<gpio_num_t>(this->int_gpio_);
-  // GT911 上电/复位期间靠 INT 电平选 I2C 地址：拉低 = 0x5D，与驱动初始化一致
+  // GT911 复位期间靠 INT 电平选 I2C 地址：拉低 = 0x5D，与驱动初始化一致。
+  // 时序与 ESPHome 官方 gt911 驱动一致：RST 拉高后 INT 继续拉低 56ms 再放开。
+  // 实测只保持 30ms 就放开时芯片起不来：产品 ID 正常但配置区全 0、触摸不扫描
   gpio_set_direction(gpio, GPIO_MODE_OUTPUT);
   gpio_set_level(gpio, 0);
   this->reset_pin_->digital_write(false);
   delay(10);
   this->reset_pin_->digital_write(true);
-  delay(30);
+  delay(56);
   gpio_set_direction(gpio, GPIO_MODE_INPUT);
   // 手册 4.3：INT 交还输入后至少等 50ms 再访问配置区，否则配置可能读回 0
   delay(60);
@@ -221,40 +223,20 @@ bool GT911Power::exit_gesture() {
   if (!this->gesture_sent_)
     return true;
 
-  // 0x814B 只在手势模式可写（Normal 下是只读的分辨率寄存器），先清掉残留手势
-  this->write_reg_(0x814B, 0x00);
-  // 首选命令 0 回 Normal，不碰复位脚：实测复位后芯片的配置区会长时间读回
-  // 全 0（分辨率校验不通过），下次入睡进不了手势模式，双击唤醒就此消失
-  if (this->write_reg_(0x8040, 0x00)) {
-    // 模式切换不是瞬时的，轮询产品 ID 最多 300ms 再判失败
-    bool normal = false;
-    for (int i = 0; i < 10 && !normal; i++) {
-      delay(20);
-      normal = this->is_normal_();
-    }
-    if (normal) {
-      this->write_reg_(0x814E, 0x00);
-      this->gesture_sent_ = false;
-      this->in_gesture_ = false;
-      ESP_LOGI(TAG, "gesture mode off (cmd 0, INT=%d)",
-               gpio_get_level(static_cast<gpio_num_t>(this->int_gpio_)));
-      return true;
-    }
-    uint8_t id[4] = {0};
-    this->read_reg_(0x8140, id, sizeof(id));
-    ESP_LOGW(TAG, "cmd 0 exit unconfirmed (id=%02X %02X %02X %02X), reset fallback", id[0], id[1],
-             id[2], id[3]);
-  } else {
-    ESP_LOGW(TAG, "cmd 0 write failed, reset fallback");
-  }
-
-  // 兜底：复位回 Normal（手册 7.1 的官方流程），每次都要用产品 ID "911" 验证
+  // 复位回 Normal（手册 7.1 官方流程：手势唤醒后 reset 再开屏）。
+  // 不再用命令 0：实测该芯片/固件上命令 0 写不进或退出不彻底，
+  // 会出现“产品 ID 正常但触摸引擎不工作”的坏状态
   for (int attempt = 0; attempt < 2; attempt++) {
     if (this->reset_chip_() && this->is_normal_()) {
+      // 复位成功还要确认配置区回来了（分辨率非 0），否则触摸不会扫描
+      uint8_t hdr[16] = {0};
+      bool cfg_ok = this->read_reg_(0x8047, hdr, sizeof(hdr)) && config_sane(hdr);
       this->write_reg_(0x814E, 0x00);
       this->gesture_sent_ = false;
       this->in_gesture_ = false;
-      ESP_LOGI(TAG, "gesture mode off (reset, INT=%d)",
+      ESP_LOGI(TAG, "gesture mode off (reset, cfg=%s res=%ux%u INT=%d)", cfg_ok ? "ok" : "ERR",
+               (unsigned) (hdr[1] | (static_cast<uint16_t>(hdr[2]) << 8)),
+               (unsigned) (hdr[3] | (static_cast<uint16_t>(hdr[4]) << 8)),
                gpio_get_level(static_cast<gpio_num_t>(this->int_gpio_)));
       return true;
     }
