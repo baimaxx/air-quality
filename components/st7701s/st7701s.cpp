@@ -57,14 +57,27 @@ bool ST7701S::panel_start() {
   if (this->handle_ != nullptr)
     return true;
   this->release_reserve_();
-  esph_log_i(TAG, "rebuild: internal dma free %u largest %u",
+  esph_log_i(TAG, "rebuild: internal dma free %u largest %u, reserved tier %d",
              (unsigned) heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_DMA | MALLOC_CAP_8BIT),
-             (unsigned) heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_DMA | MALLOC_CAP_8BIT));
-  for (int bounce_lines : BOUNCE_LINES) {
+             (unsigned) heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_DMA | MALLOC_CAP_8BIT),
+             this->reserved_lines_);
+  // 熄屏时能预留到的档位就是唤醒时最可能成功的档位：直接从它开始，
+  // 少跑必败的高档位（每次失败要分配再释放 fb/bounce，还会加剧碎片）
+  size_t start = 0;
+  if (this->reserved_lines_ != 0) {
+    for (size_t i = 0; i < sizeof(BOUNCE_LINES) / sizeof(BOUNCE_LINES[0]); i++) {
+      if (BOUNCE_LINES[i] == this->reserved_lines_) {
+        start = i;
+        break;
+      }
+    }
+  }
+  for (size_t idx = start; idx < sizeof(BOUNCE_LINES) / sizeof(BOUNCE_LINES[0]); idx++) {
+    int bounce_lines = BOUNCE_LINES[idx];
     auto config = this->build_rgb_config_(bounce_lines);
     esp_err_t err = esp_lcd_new_rgb_panel(&config, &this->handle_);
     if (err != ESP_OK) {
-      esph_log_e(TAG, "lcd_new_rgb_panel failed (bounce %d lines): %s", bounce_lines, esp_err_to_name(err));
+      esph_log_w(TAG, "lcd_new_rgb_panel failed (bounce %d lines): %s", bounce_lines, esp_err_to_name(err));
       this->handle_ = nullptr;
       continue;
     }
@@ -72,12 +85,13 @@ bool ST7701S::panel_start() {
     if (err == ESP_OK)
       err = esp_lcd_panel_init(this->handle_);
     if (err != ESP_OK) {
-      esph_log_e(TAG, "lcd panel reset/init failed (bounce %d lines): %s", bounce_lines, esp_err_to_name(err));
+      esph_log_w(TAG, "lcd panel reset/init failed (bounce %d lines): %s", bounce_lines, esp_err_to_name(err));
       esp_lcd_panel_del(this->handle_);
       this->handle_ = nullptr;
       continue;
     }
     this->pclk_current_ = this->pclk_frequency_;
+    this->reserved_lines_ = bounce_lines;
     esph_log_i(TAG, "panel started (bounce %d lines)", bounce_lines);
     return true;
   }
@@ -111,6 +125,7 @@ void ST7701S::reserve_buffers_() {
     for (auto &buf : this->bb_reserve_)
       buf = heap_caps_aligned_calloc(4, 1, bytes, MALLOC_CAP_INTERNAL | MALLOC_CAP_DMA | MALLOC_CAP_8BIT);
     if (this->bb_reserve_[0] != nullptr && this->bb_reserve_[1] != nullptr) {
+      this->reserved_lines_ = lines;
       ESP_LOGI(TAG, "bb reserve ok (%d lines, %u bytes each), internal dma free %u largest %u", lines,
                (unsigned) bytes,
                (unsigned) heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_DMA | MALLOC_CAP_8BIT),
@@ -119,6 +134,7 @@ void ST7701S::reserve_buffers_() {
     }
   }
   this->release_reserve_();
+  this->reserved_lines_ = 0;
   ESP_LOGW(TAG, "bb reserve FAIL, internal dma free %u largest %u",
            (unsigned) heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_DMA | MALLOC_CAP_8BIT),
            (unsigned) heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_DMA | MALLOC_CAP_8BIT));

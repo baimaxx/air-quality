@@ -106,6 +106,8 @@ class ST7701S final : public display::Display,
   void reserve_buffers_();
   void release_reserve_();
   void *bb_reserve_[2] = {nullptr, nullptr};
+  // 熄屏预留成功的 bounce 行数档位；唤醒时从这里开始重建，避开必败的高档位
+  int reserved_lines_{0};
 
   InternalGPIOPin *de_pin_{nullptr};
   InternalGPIOPin *pclk_pin_{nullptr};
