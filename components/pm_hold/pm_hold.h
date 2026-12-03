@@ -9,6 +9,7 @@
 #include "esp_pm.h"
 #include "driver/gpio.h"
 #include "esp_sleep.h"
+#include "driver/usb_serial_jtag.h"
 
 namespace esphome::pm_hold {
 
@@ -32,6 +33,8 @@ class PMHold : public Component {
 
   void cpu_awake();
   void cpu_sleep();
+  // 射频占空比调度用：USB 连着（开发场景）保持射频常开
+  bool is_usb_attached() { return usb_serial_jtag_is_connected(); }
   // 唤醒流程把 GT911 恢复成 Normal 模式后调用：恢复触摸驱动的下降沿中断。
   // 浅睡期间该脚中断是关闭的（电平唤醒会改触发类型，开着会中断风暴）
   void restore_touch_irq();

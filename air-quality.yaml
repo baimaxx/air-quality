@@ -23,6 +23,7 @@ esphome:
   friendly_name: Air Quality Monitor
   includes:
     - dns_fallback.h
+    - pm_diag.h
   on_boot:
     # 注意：这里必须是 -100，不能提到 800。
     # globals 组件的 setup 优先级是 29，从 NVS 读回旧值就发生在 setup 里。
@@ -136,7 +137,9 @@ external_components:
   - source:
       type: local
       path: components
-    components: [st7701s, pm_hold]
+    # mqtt 也放本地：backend connect() 打了一行补丁（超时重连改为立即重连），
+    # 详见 components/mqtt/mqtt_backend_esp32.h；升级 ESPHome 不丢
+    components: [st7701s, pm_hold, mqtt]
 
 esp32:
   board: esp32-s3-devkitc-1
@@ -192,22 +195,24 @@ wifi:
   id: wifi_comp
   ssid: !secret wifi_ssid
   password: !secret wifi_password
-  # 省电大头：射频在两次 AP beacon 之间休眠。默认 NONE 时 WiFi 一直满功率待机，
-  # 实测这一项能省 40~60mA。
-  # HIGH（MAX_MODEM）按 listen_interval 多睡几个 beacon 周期，比 LIGHT 再省 1~2mA；
-  # 代价是下行延迟到几百毫秒级，本设备只上报不收命令，无感
-  power_save_mode: HIGH
+  # NONE：开窗首连 SYN 丢包与 modem 省电无关（NONE 下仍复现，Windows/手机热点均如此）；
+  # 保留 NONE 只为少一个变量。射频只在清醒或开窗时通电；
+  # 真正省电靠熄屏时的射频占空比调度（radio_window，每 10 分钟开一个 6~22 秒的窗口）
+  power_save_mode: NONE
   # 开机跳过全信道扫描，直连已存 SSID，省掉几秒的搜网高功率
   fast_connect: true
   # DHCP 不给 DNS 时（如 Windows 移动热点）连上后补公共解析器；
   # 家里路由器正常下发 DNS 就不动作，换网不用改配置
   on_connect:
     - lambda: ensure_dns_fallback();
-  # 每次掉线记一笔（含被 AP 拒绝后重连成功的情况），存 NVS
+  # 意外掉线记一笔（含被 AP 拒绝后重连成功的情况），存 NVS。
+  # 熄屏时射频由占空比调度主动开关，不算断线
   on_disconnect:
     - lambda: |-
-        id(g_wifi_drop_cnt) = id(g_wifi_drop_cnt) + 1;
-        ESP_LOGW("wifilog", "wifi disconnected, total %u", (unsigned) id(g_wifi_drop_cnt));
+        if (!id(g_asleep)) {
+          id(g_wifi_drop_cnt) = id(g_wifi_drop_cnt) + 1;
+          ESP_LOGW("wifilog", "wifi disconnected, total %u", (unsigned) id(g_wifi_drop_cnt));
+        }
   ap:
     ssid: "AirQuality Fallback"
     password: "airquality"
@@ -233,10 +238,13 @@ time:
 
 # ---------------- 巴法云 MQTT ----------------
 # 巴法云：client_id / username / password 都填私钥
-# topic_prefix 置空 + discovery 关闭，避免 ESPHome 自动发布到未建主题
+# discovery 关闭，避免 ESPHome 往巴法云发 homeassistant 自动发现主题
 mqtt:
   id: mqtt_client
-  broker: mqtt.bemfa.com
+  # 域名直连：r8 的立即重连补丁已消除"失败后白等 10 秒"的放大效应，
+  # DNS 偶发失败（0x8001）最多多一次秒级重试，不会拖慢窗口；
+  # 用域名可在巴法云换 IP 时自愈，避免硬编码 IP 失效后设备静默失联
+  broker: bemfa.com
   port: 9501
   username: !secret bemfa_key
   password: !secret bemfa_key
@@ -250,23 +258,11 @@ mqtt:
   # 会自动重连 WiFi 和 MQTT，不需要靠重启恢复。开着的话路由器重启或
   # 信号波动都会让设备莫名其妙重启，屏幕自己亮起、趋势图短暂中断。
   reboot_timeout: 0s
-  # 每次连上巴法云都把本次复位原因发一条：
+  # 连上巴法云时把本次复位原因打进日志：
   # 1 上电 / 3 软件重启 / 4 崩溃 / 5 中断看门狗 / 6 任务看门狗 / 9 供电掉压 / 11 USB
   on_connect:
     - lambda: |-
         ESP_LOGI("boot", "mqtt on_connect: reset_reason=%d", (int)esp_reset_reason());
-    - mqtt.publish:
-        topic: esp32reset
-        payload: !lambda |-
-          char buf[8];
-          snprintf(buf, sizeof(buf), "%d", (int)esp_reset_reason());
-          return std::string(buf);
-        retain: true
-    # 黑匣子全量历史，连上就推一次（保留消息，随时能读）
-    - mqtt.publish:
-        topic: esp32boot
-        payload: !lambda 'return id(g_boot_log);'
-        retain: true
 
 globals:
   - id: g_co2
@@ -332,6 +328,26 @@ globals:
   - id: g_net_night
     type: bool
     initial_value: 'false'
+  # 射频占空比调度：上次同步窗口结束的时刻（millis 基准），熄屏后每 10 分钟开窗一次
+  - id: g_last_win_ms
+    type: uint32_t
+    initial_value: '0'
+  # 窗口各步计时（0=该步没等到）
+  - id: g_win_open_ms
+    type: uint32_t
+    initial_value: '0'
+  - id: g_win_wifi_ms
+    type: uint32_t
+    initial_value: '0'
+  - id: g_win_mqtt_ms
+    type: uint32_t
+    initial_value: '0'
+  # 开窗计时黑匣子："uptime分钟:wifi_ms,mqtt_ms,total_ms;" 追加，超长丢最旧
+  - id: g_win_log
+    type: std::string
+    restore_value: true
+    max_restore_data_length: 254
+    initial_value: '""'
   # 心跳：每 5 分钟把当前运行秒数写进 NVS，重启后据此推算上次跑了多久
   - id: g_uptime_mark
     type: uint32_t
@@ -454,7 +470,137 @@ light:
 # g_sleep_s == 0 表示常亮，脚本直接不启动倒计时。
 # mode: restart —— 任何新活动都会打断当前等待并重新开始计时。
 
+button:
+  - platform: template
+    name: "wifi off 60min test"
+    id: btn_wifi_off_test
+    entity_category: diagnostic
+    on_press:
+      - script.execute: wifi_off_test
+  - platform: template
+    name: "diag dump"
+    id: btn_diag_dump
+    entity_category: diagnostic
+    on_press:
+      - lambda: |-
+          pm_diag_report();
+          ESP_LOGI("batcurve", "A:%s", id(g_bat_log).c_str());
+          ESP_LOGI("batcurve", "B:%s", id(g_bat_log_b).c_str());
+          ESP_LOGI("wincurve", "W:%s", id(g_win_log).c_str());
+          ESP_LOGI("boot", "hist=%s", id(g_boot_log).c_str());
+
 script:
+  # 临时诊断：关射频 60 分钟后自动恢复，对照耗电
+  - id: wifi_off_test
+    then:
+      - lambda: |-
+          ESP_LOGW("wtest", "wifi off 60min test start");
+          id(wifi_comp)->disable();
+      - delay: 3600s
+      - lambda: |-
+          ESP_LOGW("wtest", "wifi off test end, re-enable");
+          id(wifi_comp)->enable();
+  # 熄屏射频占空比调度 —— 实测耗电几乎全部来自射频保持连接：同一块电池连着热点约
+  # -70~-100mV/小时，关掉射频整小时电压零下降。熄屏后默认断射频，每 10 分钟开约
+  # 5 秒窗口上报巴法云；亮屏立即恢复常连；USB 连着（开发场景）保持常开。
+  - id: radio_window
+    mode: single
+    then:
+      # 守卫必须放外层 if：lambda 里的 return 只退出该 lambda，包裹整段才能真正放弃本次窗口
+      - if:
+          condition:
+            lambda: |-
+              if (!id(g_asleep) || id(g_net_night)) return false;
+              if (id(pm_hold_cmp)->is_usb_attached()) return false;
+              // g_net_night 要等 600s 刻度才翻转，跨零点的窗口按钟面直接拦
+              auto t = id(sntp_time).now();
+              if (t.is_valid() && t.hour < 6) return false;
+              return true;
+          then:
+            - lambda: |-
+                id(g_win_open_ms) = millis();
+                id(g_win_wifi_ms) = 0;
+                id(g_win_mqtt_ms) = 0;
+                id(wifi_comp)->enable();
+                ESP_LOGI("wifilog", "radio window: on");
+            - wait_until:
+                condition:
+                  lambda: "return id(wifi_comp)->is_connected();"
+                timeout: 15s
+            - lambda: |-
+                if (id(wifi_comp)->is_connected()) id(g_win_wifi_ms) = millis();
+            # 刚入网后短暂避开首批下行帧丢包高发期；丢了也有立即重连兜底
+            - delay: 1s
+            - lambda: id(mqtt_client)->enable();
+            # 正常情况下本步 ~0.1s；10s 超时足够覆盖偶发重试，坏网时少空转
+            - wait_until:
+                condition:
+                  lambda: "return id(mqtt_client)->is_connected();"
+                timeout: 10s
+            - lambda: |-
+                if (id(mqtt_client)->is_connected()) id(g_win_mqtt_ms) = millis();
+            # 等 MQTT 会话稳定再发布
+            - delay: 1s
+            - script.execute: bemfa_push
+            # 汇总日志和 NVS 写入放在关射频之前，后面隔 1.5 秒让日志/发布报文送出再关
+            - lambda: |-
+                // 窗口各步耗时：wifi/mqtt 相对开窗时刻，-1 表示超时没等到
+                int w = id(g_win_wifi_ms)
+                            ? (int) (id(g_win_wifi_ms) - id(g_win_open_ms))
+                            : -1;
+                int m = id(g_win_mqtt_ms)
+                            ? (int) (id(g_win_mqtt_ms) - id(g_win_open_ms))
+                            : -1;
+                int t = (int) (millis() - id(g_win_open_ms));
+                // DNS 探针已撤：同步解析曾在热点半死时把主循环卡死 ~186s，字段恒定 -1 保持记录格式
+                int d = -1;
+                ESP_LOGI("wifilog",
+                         "radio window: wifi=%dms mqtt=%dms dns=%dms total=%dms",
+                         w, m, d, t);
+                ESP_LOGI("wifilog",
+                         "radio window: boot hist=%s",
+                         id(g_boot_log).c_str());
+                std::string &s = id(g_win_log);
+                char rec[28];
+                snprintf(rec, sizeof(rec), "%u:%d,%d,%d,%d;",
+                         (unsigned) (millis() / 60000), w, m, d, t);
+                s += rec;
+                while (s.size() > 230) {
+                  size_t p = s.find(';');
+                  if (p == std::string::npos) break;
+                  s.erase(0, p + 1);
+                }
+            - delay: 1500ms
+            - lambda: |-
+                id(g_last_win_ms) = millis();
+                // 窗口期间被点亮或进入夜间：保持射频现状，由对应流程处理
+                if (!id(g_asleep) || id(g_net_night)) return;
+                if (id(pm_hold_cmp)->is_usb_attached()) return;
+                id(mqtt_client)->disable();
+                id(wifi_comp)->disable();
+                ESP_LOGI("wifilog", "radio window: off");
+  # 巴法云 004 数据上报；射频窗口和 600 秒定时器共用
+  - id: bemfa_push
+    then:
+      - if:
+          condition:
+            lambda: 'return id(co2_sensor).has_state();'
+          then:
+            - mqtt.publish:
+                topic: esp32air004
+                payload: !lambda |-
+                  char buf[48];
+                  // 数据超时：开关位报 off，远端能看出传感器已失效，
+                  // 不会把最后一组旧值当新鲜数据一直读
+                  bool stale = id(g_last_ok_ms) != 0 &&
+                               (millis() - id(g_last_ok_ms)) > 420000UL;
+                  if (stale) {
+                    snprintf(buf, sizeof(buf), "#%.1f#%.1f#off", id(g_temp), id(g_hum));
+                  } else {
+                    snprintf(buf, sizeof(buf), "#%.1f#%.1f#on###%.0f",
+                             id(g_temp), id(g_hum), id(g_co2));
+                  }
+                  return std::string(buf);
   - id: screen_wake
     mode: restart
     then:
@@ -486,6 +632,10 @@ script:
                       // 先关触摸中断：入睡期间 INT 会跳变，别让驱动收到假触摸
                       id(pm_hold_cmp)->disable_touch_irq();
                       id(lcd)->panel_stop();
+                      if (!id(pm_hold_cmp)->is_usb_attached()) {
+                        id(mqtt_client)->disable();
+                        id(wifi_comp)->disable();
+                      }
                       id(pm_hold_cmp)->cpu_sleep();
             - script.stop: screen_wake
       # 只在真正从熄屏状态唤醒时才恢复主频并继续渲染。
@@ -513,6 +663,11 @@ script:
                 id(g_wake_fail) = false;
                 id(g_asleep) = false;
                 id(g_ui_force) = true;
+                // 亮屏立即恢复射频常连（夜间窗口除外）
+                if (!id(g_net_night)) {
+                  id(mqtt_client)->enable();
+                  id(wifi_comp)->enable();
+                }
                 // 芯片已回 Normal，恢复触摸驱动的中断（浅睡时被电平唤醒关掉了）
                 id(pm_hold_cmp)->restore_touch_irq();
                 id(lcd)->panel_sleep_out();
@@ -578,6 +733,11 @@ script:
             - lambda: |-
                 id(pm_hold_cmp)->disable_touch_irq();
                 id(lcd)->panel_stop();
+                // 熄屏默认断射频，改由 10 分钟占空比窗口上报（USB 开发场景除外）
+                if (!id(pm_hold_cmp)->is_usb_attached()) {
+                  id(mqtt_client)->disable();
+                  id(wifi_comp)->disable();
+                }
                 id(pm_hold_cmp)->cpu_sleep();
 
   # 熄屏期间的触摸检查：静息时靠 pm_hold 的 GPIO 低电平唤醒（见 pm_hold 配置），
@@ -862,7 +1022,7 @@ sensor:
     id: bat_v
     name: "Battery Voltage"
     attenuation: 12db
-    update_interval: 300s
+    update_interval: 60s
     filters:
       - multiply: 3.0216       # 1/3 分压 × 官方 0.992857 校准
     # 每 5 分钟一行，用来看分压系数对不对（万用表量电池端电压对一下）
@@ -1214,16 +1374,6 @@ lvgl:
             align: TOP_RIGHT
             x: -110
             y: 30
-
-        # ---- 电量（与仪表页同位置）----
-        - label:
-            id: bat_label2
-            text: "--"
-            text_font: num24
-            text_color: 0x9AA9B1
-            align: TOP_RIGHT
-            x: -24
-            y: 86
 
         # ---- 设置入口（趋势页也要能进）----
         - obj:
@@ -2320,13 +2470,11 @@ interval:
             if (bat < 0) snprintf(bb, sizeof(bb), "--");
             else snprintf(bb, sizeof(bb), "%d%% %.2fV", bat, bat_mv / 100.0f);
             lv_label_set_text(id(bat_label), bb);
-            lv_label_set_text(id(bat_label2), bb);
             uint32_t bc = bat < 0     ? 0x78848A   // 没读数
                         : bat <= 10   ? 0xE5534B   // 红
                         : bat <= 20   ? 0xE5B957   // 黄
                                       : 0x9AA9B1;
             lv_obj_set_style_text_color(id(bat_label), lv_color_hex(bc), 0);
-            lv_obj_set_style_text_color(id(bat_label2), lv_color_hex(bc), 0);
           }
 
           // ---- 只在数值真的变了才动界面 ----
@@ -2455,55 +2603,50 @@ interval:
             lv_obj_set_style_border_color(id(trend_state), bd, 0);
           }
 
-  # 测试分支：每 10 分钟把 esp_pm 的锁状态打到串口，用来确认浅睡没被别的
-  # 组件卡住（USB 接电脑时浅睡本身会被禁用，属预期，看锁列表即可）
+  # 临时诊断：每 10 分钟把浅睡计数/占用中的电源锁/CPU 档位时间占比
+  # 记成一行日志（电池上没有串口，走日志流带回；定位完删除）
   - interval: 10min
     then:
-      - lambda: esp_pm_dump_locks(stdout);
-  # 每 5 分钟：夜间关网调度 + 离线统计 + 往巴法云推一条数据。
+      - lambda: pm_diag_report();
+  # 每 10 分钟：夜间关网调度 + 离线统计 + 往巴法云推一条数据。
   # 巴法云规定 004（传感器）设备的消息格式必须是：
   #   #温度#湿度#开关状态#空气质量#pm2.5#二氧化碳浓度
   # 前面字段不能省，后面可以省，中间可以空但 # 不能少。
   # 注意：往 004 主题发裸数字（比如 "946"）巴法云解析不了，米家同步过去是空设备。
-  # 复位原因和黑匣子只在 mqtt on_connect 发一次（见上），这里不重复发。
-  - interval: 300s
+  - interval: 600s
     then:
-      # 夜间关射频（0:00~6:00）：WiFi 实测约 9mA，是熄屏后剩的最大一块。
-      # 每 5 分钟对一次表，开机/重启发生在夜里也能自己进窗口（SNTP 没同步前不动）
+      # 夜间关射频（0:00~6:00）。每 10 分钟对一次表，开机/重启发生在夜里也能自己进窗口
+      # （SNTP 没同步前不动）。白天结束夜间窗口时不直接开射频：熄屏交给占空比窗口，
+      # 亮屏由屏幕活动恢复
       - lambda: |-
           auto t = id(sntp_time).now();
           if (!t.is_valid()) return;
           bool night = t.hour < 6;
           if (night && !id(g_net_night)) {
             id(g_net_night) = true;
+            id(mqtt_client)->disable();
             id(wifi_comp)->disable();
             ESP_LOGI("wifilog", "night window: wifi off");
           } else if (!night && id(g_net_night)) {
             id(g_net_night) = false;
-            id(wifi_comp)->enable();
-            ESP_LOGI("wifilog", "night window: wifi on");
+            ESP_LOGI("wifilog", "night window: end");
           }
-      # 离线分钟统计：开机 2 分钟后，只要没连上就记 5 分钟；夜间关网不计
+      # 离线分钟统计：只统计亮屏期间（熄屏的射频关闭是调度行为，不算离线）
       - lambda: |-
-          if (!id(g_net_night) && millis() > 120000UL && !id(wifi_comp)->is_connected()) {
-            id(g_wifi_off_min) = id(g_wifi_off_min) + 5;
+          if (!id(g_asleep) && !id(g_net_night) && millis() > 120000UL &&
+              !id(wifi_comp)->is_connected()) {
+            id(g_wifi_off_min) = id(g_wifi_off_min) + 10;
           }
       - if:
           condition:
-            lambda: 'return id(co2_sensor).has_state() && !id(g_net_night);'
+            lambda: 'return !id(g_net_night) && id(mqtt_client)->is_connected();'
           then:
-            - mqtt.publish:
-                topic: esp32air004
-                payload: !lambda |-
-                  char buf[48];
-                  // 数据超时：开关位报 off，远端能看出传感器已失效，
-                  // 不会把最后一组旧值当新鲜数据一直读
-                  bool stale = id(g_last_ok_ms) != 0 &&
-                               (millis() - id(g_last_ok_ms)) > 420000UL;
-                  if (stale) {
-                    snprintf(buf, sizeof(buf), "#%.1f#%.1f#off", id(g_temp), id(g_hum));
-                  } else {
-                    snprintf(buf, sizeof(buf), "#%.1f#%.1f#on###%.0f",
-                             id(g_temp), id(g_hum), id(g_co2));
-                  }
-                  return std::string(buf);
+            - script.execute: bemfa_push
+  # 熄屏射频占空比调度：每 60 秒看一眼，满 10 分钟且仍熄屏就开一个同步窗口
+  - interval: 60s
+    then:
+      - if:
+          condition:
+            lambda: "return id(g_asleep) && !id(g_net_night) && (millis() - id(g_last_win_ms) >= 600000UL);"
+          then:
+            - script.execute: radio_window

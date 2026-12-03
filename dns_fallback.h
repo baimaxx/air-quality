@@ -4,6 +4,7 @@
 
 // Windows 移动热点(ICS)的 DHCP 不下发 DNS，lwIP 会直接拒绝解析（ERR_VAL）。
 // 连上 WiFi 后如果系统里没有 DNS，补公共解析器；路由器正常下发 DNS 时不动作。
+// 注意：解析流量要穿过 ICS NAT，首次查询可能被丢，mqtt 组件自带 5 秒退避重试兜底。
 inline void ensure_dns_fallback() {
   esp_netif_t *netif = esp_netif_get_handle_from_ifkey("WIFI_STA_DEF");
   if (netif == nullptr) {
