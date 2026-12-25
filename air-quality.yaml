@@ -280,11 +280,6 @@ globals:
     type: uint16_t
     restore_value: true
     initial_value: '30'
-  # 通风提醒阈值
-  - id: g_threshold
-    type: uint16_t
-    restore_value: true
-    initial_value: '1200'
   # 校准参考浓度
   - id: g_ref_ppm
     type: uint16_t
@@ -657,20 +652,6 @@ script:
             bool on = (id(g_sleep_s) == sleep_vals[i]);
             lv_obj_set_style_bg_color(sleep_btns[i], lv_color_hex(on ? 0x1B3A40 : 0x141F27), 0);
             lv_obj_set_style_border_color(sleep_btns[i], lv_color_hex(on ? 0x4F9AA2 : 0x2C3A44), 0);
-          }
-
-          lv_obj_t *th_btns[4] = {id(btn_th800), id(btn_th1000), id(btn_th1200), id(btn_th1500)};
-          const int th_vals[4] = {800, 1000, 1200, 1500};
-          for (int i = 0; i < 4; i++) {
-            bool on = (id(g_threshold) == th_vals[i]);
-            lv_obj_set_style_bg_color(th_btns[i], lv_color_hex(on ? 0x1B3A40 : 0x141F27), 0);
-            lv_obj_set_style_border_color(th_btns[i], lv_color_hex(on ? 0x4F9AA2 : 0x2C3A44), 0);
-          }
-
-          {
-            char b[16];
-            snprintf(b, sizeof(b), "%d ppm", id(g_threshold));
-            lv_label_set_text(id(th_value), b);
           }
 
 # ---------------- 显示 ----------------
@@ -1225,7 +1206,7 @@ lvgl:
             x: 160
             y: 128
 
-        # ---- 右侧状态胶囊：超时 > 建议通风 > 当前分级 ----
+        # ---- 右侧状态胶囊：超时 > 当前分级 ----
         - obj:
             id: trend_state
             width: 160
@@ -1390,7 +1371,7 @@ lvgl:
             - obj:
                 id: settings_panel
                 width: 100%
-                height: 600
+                height: 518
                 bg_color: 0x0F171D
                 bg_opa: COVER
                 border_width: 1
@@ -1586,38 +1567,6 @@ lvgl:
                       widgets:
                         - label: {text: "常亮", text_font: cn22, text_color: 0xB5C2C8, align: CENTER}
 
-                  # ---- 通风提醒阈值入口 ----
-                  - obj:
-                      id: btn_threshold
-                      width: 432
-                      height: 66
-                      radius: 16
-                      bg_color: 0x141F27
-                      bg_opa: COVER
-                      border_width: 1
-                      border_color: 0x30424B
-                      pad_all: 0
-                      scrollable: false
-                      align: TOP_MID
-                      y: 338
-                      on_click:
-                        - lambda: id(g_active_ms) = millis();
-                        - lvgl.widget.show: threshold_dialog
-                      widgets:
-                        - label:
-                            text: "通风提醒阈值"
-                            text_font: cn22
-                            text_color: 0xE8F1F4
-                            align: LEFT_MID
-                            x: 20
-                        - label:
-                            id: th_value
-                            text: "1200 ppm"
-                            text_font: num24
-                            text_color: 0x9DB0B9
-                            align: RIGHT_MID
-                            x: -20
-
                   # ---- 基线校准入口 ----
                   - obj:
                       id: btn_cal
@@ -1631,7 +1580,7 @@ lvgl:
                       pad_all: 0
                       scrollable: false
                       align: TOP_MID
-                      y: 420
+                      y: 338
                       on_click:
                         - lambda: id(g_active_ms) = millis();
                         - lvgl.widget.show: calibration_dialog
@@ -1662,7 +1611,7 @@ lvgl:
                       pad_all: 0
                       scrollable: false
                       align: TOP_MID
-                      y: 502
+                      y: 420
                       on_click:
                         - lambda: id(g_active_ms) = millis();
                         - if:
@@ -1691,150 +1640,6 @@ lvgl:
                             text_color: 0x9DB0B9
                             align: RIGHT_MID
                             x: -20
-
-      # ---- 通风提醒阈值弹窗 ----
-      - obj:
-          id: threshold_dialog
-          width: 100%
-          height: 100%
-          bg_color: 0x000000
-          bg_opa: COVER
-          border_width: 0
-          radius: 0
-          pad_all: 0
-          scrollable: false
-          hidden: true
-          on_click:
-            - lambda: id(g_active_ms) = millis();
-            - lvgl.widget.hide: threshold_dialog
-          widgets:
-            - obj:
-                width: 416
-                height: 352
-                bg_color: 0x101820
-                bg_opa: COVER
-                border_width: 1
-                border_color: 0x33424C
-                radius: 24
-                pad_all: 0
-                scrollable: false
-                clickable: true
-                align: TOP_MID
-                y: 112
-                widgets:
-                  - label:
-                      text: "通风提醒阈值"
-                      text_font: cn28
-                      text_color: 0xE6EEF1
-                      align: TOP_LEFT
-                      x: 24
-                      y: 20
-
-                  - label:
-                      text: "达到阈值后提示通风"
-                      text_font: cn22
-                      text_color: 0xB2C0C7
-                      align: TOP_LEFT
-                      x: 24
-                      y: 64
-
-                  - obj:
-                      id: btn_th800
-                      width: 176
-                      height: 60
-                      radius: 14
-                      bg_color: 0x141F27
-                      bg_opa: COVER
-                      border_width: 1
-                      border_color: 0x2C3A44
-                      pad_all: 0
-                      scrollable: false
-                      align: TOP_LEFT
-                      x: 24
-                      y: 112
-                      on_click:
-                        - lambda: id(g_threshold) = 800;
-                        - script.execute: sync_settings_ui
-                      widgets:
-                        - label: {text: "800 ppm", text_font: num24, text_color: 0xB5C2C8, align: CENTER}
-
-                  - obj:
-                      id: btn_th1000
-                      width: 176
-                      height: 60
-                      radius: 14
-                      bg_color: 0x141F27
-                      bg_opa: COVER
-                      border_width: 1
-                      border_color: 0x2C3A44
-                      pad_all: 0
-                      scrollable: false
-                      align: TOP_LEFT
-                      x: 216
-                      y: 112
-                      on_click:
-                        - lambda: id(g_threshold) = 1000;
-                        - script.execute: sync_settings_ui
-                      widgets:
-                        - label: {text: "1000 ppm", text_font: num24, text_color: 0xB5C2C8, align: CENTER}
-
-                  - obj:
-                      id: btn_th1200
-                      width: 176
-                      height: 60
-                      radius: 14
-                      bg_color: 0x141F27
-                      bg_opa: COVER
-                      border_width: 1
-                      border_color: 0x2C3A44
-                      pad_all: 0
-                      scrollable: false
-                      align: TOP_LEFT
-                      x: 24
-                      y: 184
-                      on_click:
-                        - lambda: id(g_threshold) = 1200;
-                        - script.execute: sync_settings_ui
-                      widgets:
-                        - label: {text: "1200 ppm", text_font: num24, text_color: 0xB5C2C8, align: CENTER}
-
-                  - obj:
-                      id: btn_th1500
-                      width: 176
-                      height: 60
-                      radius: 14
-                      bg_color: 0x141F27
-                      bg_opa: COVER
-                      border_width: 1
-                      border_color: 0x2C3A44
-                      pad_all: 0
-                      scrollable: false
-                      align: TOP_LEFT
-                      x: 216
-                      y: 184
-                      on_click:
-                        - lambda: id(g_threshold) = 1500;
-                        - script.execute: sync_settings_ui
-                      widgets:
-                        - label: {text: "1500 ppm", text_font: num24, text_color: 0xB5C2C8, align: CENTER}
-
-                  - obj:
-                      width: 368
-                      height: 64
-                      radius: 14
-                      bg_color: 0x1C3F47
-                      bg_opa: COVER
-                      border_width: 1
-                      border_color: 0x2E646D
-                      pad_all: 0
-                      scrollable: false
-                      align: TOP_MID
-                      y: 264
-                      on_click:
-                        - lambda: id(g_active_ms) = millis();
-                        - lvgl.widget.hide: threshold_dialog
-                      widgets:
-                        - label: {text: "完成", text_font: cn22, text_color: 0xECFCFF, align: CENTER}
 
       # ---- 手动基线校准弹窗 ----
       - obj:
@@ -2437,16 +2242,10 @@ interval:
           lv_obj_set_style_text_color(id(trend_value),
                                       lv_color_hex(stale ? 0x9AA5AA : 0xF0F4F6), 0);
 
-          // ---- 右侧胶囊：超时 > 建议通风 > 当前分级 ----
+          // ---- 右侧胶囊：超时 > 当前分级 ----
           if (stale) {
             lv_label_set_text(id(trend_state_label), "超时");
             lv_obj_set_width(id(trend_state), 84);
-            lv_obj_set_style_text_color(id(trend_state_label), lv_color_hex(0xE5B957), 0);
-            lv_obj_set_style_bg_color(id(trend_state), lv_color_hex(0x3D3422), 0);
-            lv_obj_set_style_border_color(id(trend_state), lv_color_hex(0x67542B), 0);
-          } else if (co2 >= (float)id(g_threshold)) {
-            lv_label_set_text(id(trend_state_label), "建议通风");
-            lv_obj_set_width(id(trend_state), 160);
             lv_obj_set_style_text_color(id(trend_state_label), lv_color_hex(0xE5B957), 0);
             lv_obj_set_style_bg_color(id(trend_state), lv_color_hex(0x3D3422), 0);
             lv_obj_set_style_border_color(id(trend_state), lv_color_hex(0x67542B), 0);
