@@ -10,11 +10,10 @@
 - CO2 圆环仪表，四级配色，配温湿度与时钟
 - 8 小时趋势柱状图，每格 30 分钟，数据存 NVS 不丢
 - 触摸设置面板：亮度、自动息屏、通风阈值、传感器基线校准
-- 触摸屏幕或晃动设备唤醒，约 0.2 秒亮屏
-- 熄屏自动浅睡省电：销毁 RGB 面板释放浅睡锁、面板 sleep-in、CPU 40MHz；0–6 点自动关 WiFi
-- 巴法云 MQTT 上报（每 5 分钟）、内置网页
-- 断网自动开热点配网（仅开机后前 5 分钟；重试超时会关掉 WiFi，需断电重插再试）
-- DHCP 不下发 DNS 时（如 Windows 移动热点）连上 WiFi 自动补公共解析器
+- 触摸屏幕唤醒，约 0.2 秒亮屏
+- 熄屏自动浅睡省电：销毁 RGB 面板释放浅睡锁、面板 sleep-in、CPU 40MHz；熄屏后蓝牙广播按需（读数变化后连播 20 秒 + 60 秒心跳）
+- 米家：模拟米家智能温湿度计 3 Pro（MJWSD07MMC），手机蓝牙直连 + 加密广播给网关上报
+- WiFi 默认关闭：断电冷启动开 45 秒窗口对时，OTA/配网走设置页「联网维护」5 分钟窗口
 
 ## 硬件
 
@@ -30,7 +29,8 @@ I2C：SDA 15 / SCL 7。背光：GPIO6。
 air-quality.yaml      ESPHome 主配置
 components/st7701s/   本地覆盖的显示组件（熄屏 sleep-in / 销毁重建、唤醒降档重建）
 components/pm_hold/   电源管理锁：给 CPU 保频、USB 连接时跳过浅睡
-secrets.yaml.example  密钥模板
+components/miot_t3pro/ 米家 3 Pro 蓝牙模拟（miot-ble-sdk 移植，含绑定身份存 NVS）
+secrets.yaml.example  密钥模板（WiFi ssid / password）
 fonts/               思源黑体（界面字形来源）
 enclosure/           3D 打印外壳（源码 / STEP / STL / 说明）
 ```

@@ -16,115 +16,111 @@
 #   2. 趋势页：最近 8 小时，每 30 分钟一根柱（16 根）+ 网格线 + 轴标签
 #   设置与校准走覆盖层 / 弹窗，不占主视图。
 #
-# 交互：拿起或触摸点亮背光，无动作 N 秒自动熄屏（N 可在设置里选）
+# 交互：触摸点亮背光，无动作 N 秒自动熄屏（N 可在设置里选）
 
 esphome:
   name: air-quality
   friendly_name: Air Quality Monitor
   includes:
-    - dns_fallback.h
     - pm_diag.h
   on_boot:
-    # 注意：这里必须是 -100，不能提到 800。
-    # globals 组件的 setup 优先级是 29，从 NVS 读回旧值就发生在 setup 里。
-    # 如果在它之前（priority 800）改 g_boot_log / g_uptime_mark，
-    # 随后 globals 的 setup 会把改过的值当成"已保存值"记进 last_checked_value_，
-    # 于是 update() 永远判定"没变化"，一条都不会落盘。
-    priority: -100
-    then:
-      # ---- 黑匣子：把本次复位原因追加进历史 ----
-      # 条目格式 "复位原因/上次运行秒数"，逗号分隔，最多保留 20 条。
-      # 上次运行秒数来自 g_uptime_mark 的心跳（每 5 分钟写一次 NVS），
-      # 精度 ±5 分钟；条目里是 0 说明上次运行不足 5 分钟就复位了。
-      - lambda: |-
-          const int reason = (int) esp_reset_reason();
-          const uint32_t last_up = id(g_uptime_mark);
-          std::string h = id(g_boot_log);
-          char ent[24];
-          snprintf(ent, sizeof(ent), "%d/%u", reason, (unsigned) last_up);
-          if (!h.empty()) h += ",";
-          h += ent;
-          // 只保留最近 20 条，超出从头部截掉
-          int n = 1;
-          for (char c : h) if (c == ',') n++;
-          while (n > 20) {
-            size_t p = h.find(',');
-            if (p == std::string::npos) break;
-            h.erase(0, p + 1);
-            n--;
-          }
-          id(g_boot_log) = h;
-          id(g_uptime_mark) = 0;
-          ESP_LOGI("blackbox", "reset_reason=%d last_uptime=%us hist=%s", reason, (unsigned) last_up, h.c_str());
-      # 本次复位原因：1 上电 / 3 软件重启 / 4 崩溃 / 6 任务看门狗 / 9 供电掉压
-      - lambda: |-
-          const char *r = "UNKNOWN";
-          switch (esp_reset_reason()) {
-            case ESP_RST_POWERON:    r = "POWERON"; break;
-            case ESP_RST_EXT:        r = "EXT_PIN"; break;
-            case ESP_RST_SW:         r = "SW_RESTART"; break;
-            case ESP_RST_PANIC:      r = "PANIC"; break;
-            case ESP_RST_INT_WDT:    r = "INT_WDT"; break;
-            case ESP_RST_TASK_WDT:   r = "TASK_WDT"; break;
-            case ESP_RST_WDT:        r = "RTC_WDT"; break;
-            case ESP_RST_DEEPSLEEP:  r = "DEEPSLEEP"; break;
-            case ESP_RST_BROWNOUT:   r = "BROWNOUT"; break;
-            case ESP_RST_SDIO:       r = "SDIO"; break;
-            case ESP_RST_USB:        r = "USB"; break;
-            case ESP_RST_JTAG:       r = "JTAG"; break;
-            case ESP_RST_EFUSE:      r = "EFUSE"; break;
-            case ESP_RST_PWR_GLITCH: r = "PWR_GLITCH"; break;
-            case ESP_RST_CPU_LOCKUP: r = "CPU_LOCKUP"; break;
-            default: break;
-          }
-          ESP_LOGI("boot", "reset_reason=%d (%s)", (int)esp_reset_reason(), r);
-      # 蜂鸣器使能拉低
-      - output.turn_off: buzzer_en
-      # 去掉拖动的起始死区（默认 10px），手指一动页面就跟上
-      - lambda: |-
-          for (lv_indev_t *i = lv_indev_get_next(nullptr); i != nullptr; i = lv_indev_get_next(i)) {
-            lv_indev_set_scroll_limit(i, 3);
-          }
-      # 把持久化的亮度 / 息屏时长 / 阈值同步到界面
-      - script.execute: sync_settings_ui
-      # 开机点亮，交给熄屏脚本统一管计时
-      - script.execute: screen_wake
-      # 单次测量模式下，第一次读数本来要等一个采样周期（300 秒）的轮询。
-      # 这里开机后主动触发一次测量，让第一屏真实数据在 13 秒左右出来
-      # （8 秒等待：setup() 结束时已经自动发起过一次测量，约 2~7 秒，
-      #  提前触发会撞上正在进行的测量被 NACK）
-      - delay: 8s
-      # 上次记录下来的耗电曲线。放在 8 秒后：太靠前会跟开机横幅一起滚过去，
-      # 人（和串口监视器）都还没接上就没了。空的时候也打一行，好确认记录器是活的。
-      - lambda: |-
-          ESP_LOGI("batlog", "耗电曲线 %u+%u 字节（分钟:0.01V）: %s%s",
-                   (unsigned) id(g_bat_log_b).size(), (unsigned) id(g_bat_log).size(),
-                   id(g_bat_log_b).c_str(), id(g_bat_log).c_str());
-      - lambda: |-
-          ESP_LOGI("stallog", "stall log %u bytes: %s",
-                   (unsigned) id(g_stall_log).size(), id(g_stall_log).c_str());
-      - lambda: |-
-          ESP_LOGI("screenlog", "screen log %u bytes: %s",
-                   (unsigned) id(g_screen_log).size(), id(g_screen_log).c_str());
-      - lambda: |-
-          ESP_LOGI("wifilog", "wifi 累计断线 %u 次，离线 %u 分钟",
-                   (unsigned) id(g_wifi_drop_cnt), (unsigned) id(g_wifi_off_min));
-      # GT911 配置诊断（只读）：0x8055 低 4 位 = 无触摸多久后自动进 Green
-      # 低功耗模式（0~15 秒），0x804D/0x804E = 模块开关。用来确认芯片当前
-      # 是否已经靠自动空闲降到 Green（3.3mA 档），还是仍停在 Normal
-      - lambda: |-
-          uint8_t reg[2] = {0x80, 0x47};
-          uint8_t cfg[16] = {0};
-          if ((int) id(i2c_bus)->write(0x5D, reg, 2) == 0 &&
-              (int) id(i2c_bus)->read(0x5D, cfg, sizeof(cfg)) == 0) {
-            ESP_LOGI("gt911cfg", "ver=%d msw1=%02X msw2=%02X lpctl=%02X refresh=%02X",
-                     cfg[0], cfg[6], cfg[7], cfg[14], cfg[15]);
-          } else {
-            ESP_LOGW("gt911cfg", "read config failed");
-          }
-      - component.update: scd41
-      # 有界重试：每 60 秒算一次尝试，5 次都失败才关射频（见 wifi_retry）
-      - script.execute: wifi_retry
+      # 注意：这里必须是 -100，不能提到 800。
+      # globals 组件的 setup 优先级是 29，从 NVS 读回旧值就发生在 setup 里。
+      # 如果在它之前（priority 800）改 g_boot_log / g_uptime_mark，
+      # 随后 globals 的 setup 会把改过的值当成"已保存值"记进 last_checked_value_，
+      # 于是 update() 永远判定"没变化"，一条都不会落盘。
+    - priority: -100
+      then:
+        # ---- 黑匣子：把本次复位原因追加进历史 ----
+        # 条目格式 "复位原因/上次运行秒数"，逗号分隔，最多保留 20 条。
+        # 上次运行秒数来自 g_uptime_mark 的心跳（每 5 分钟写一次 NVS），
+        # 精度 ±5 分钟；条目里是 0 说明上次运行不足 5 分钟就复位了。
+        - lambda: |-
+            const int reason = (int) esp_reset_reason();
+            const uint32_t last_up = id(g_uptime_mark);
+            std::string h = id(g_boot_log);
+            char ent[24];
+            snprintf(ent, sizeof(ent), "%d/%u", reason, (unsigned) last_up);
+            if (!h.empty()) h += ",";
+            h += ent;
+            // 只保留最近 20 条，超出从头部截掉
+            int n = 1;
+            for (char c : h) if (c == ',') n++;
+            while (n > 20) {
+              size_t p = h.find(',');
+              if (p == std::string::npos) break;
+              h.erase(0, p + 1);
+              n--;
+            }
+            id(g_boot_log) = h;
+            id(g_uptime_mark) = 0;
+            ESP_LOGI("blackbox", "reset_reason=%d last_uptime=%us hist=%s", reason, (unsigned) last_up, h.c_str());
+        # 本次复位原因：1 上电 / 3 软件重启 / 4 崩溃 / 6 任务看门狗 / 9 供电掉压
+        - lambda: |-
+            const char *r = "UNKNOWN";
+            switch (esp_reset_reason()) {
+              case ESP_RST_POWERON:    r = "POWERON"; break;
+              case ESP_RST_EXT:        r = "EXT_PIN"; break;
+              case ESP_RST_SW:         r = "SW_RESTART"; break;
+              case ESP_RST_PANIC:      r = "PANIC"; break;
+              case ESP_RST_INT_WDT:    r = "INT_WDT"; break;
+              case ESP_RST_TASK_WDT:   r = "TASK_WDT"; break;
+              case ESP_RST_WDT:        r = "RTC_WDT"; break;
+              case ESP_RST_DEEPSLEEP:  r = "DEEPSLEEP"; break;
+              case ESP_RST_BROWNOUT:   r = "BROWNOUT"; break;
+              case ESP_RST_SDIO:       r = "SDIO"; break;
+              case ESP_RST_USB:        r = "USB"; break;
+              case ESP_RST_JTAG:       r = "JTAG"; break;
+              case ESP_RST_EFUSE:      r = "EFUSE"; break;
+              case ESP_RST_PWR_GLITCH: r = "PWR_GLITCH"; break;
+              case ESP_RST_CPU_LOCKUP: r = "CPU_LOCKUP"; break;
+              default: break;
+            }
+            ESP_LOGI("boot", "reset_reason=%d (%s)", (int)esp_reset_reason(), r);
+        # 蜂鸣器使能拉低
+        - output.turn_off: buzzer_en
+        # 去掉拖动的起始死区（默认 10px），手指一动页面就跟上
+        - lambda: |-
+            for (lv_indev_t *i = lv_indev_get_next(nullptr); i != nullptr; i = lv_indev_get_next(i)) {
+              lv_indev_set_scroll_limit(i, 3);
+            }
+        # 把持久化的亮度 / 息屏时长 / 阈值同步到界面
+        - script.execute: sync_settings_ui
+        # 开机点亮，交给熄屏脚本统一管计时
+        - script.execute: screen_wake
+        # 单次测量模式下，第一次读数本来要等一个采样周期（600 秒）的轮询。
+        # 这里开机后主动触发一次测量，让第一屏真实数据在 13 秒左右出来
+        # （8 秒等待：setup() 结束时已经自动发起过一次测量，约 2~7 秒，
+        #  提前触发会撞上正在进行的测量被 NACK）
+        - delay: 8s
+        # 上次记录下来的耗电曲线。放在 8 秒后：太靠前会跟开机横幅一起滚过去，
+        # 人（和串口监视器）都还没接上就没了。空的时候也打一行，好确认记录器是活的。
+        - lambda: |-
+            ESP_LOGI("batlog", "耗电曲线 %u+%u 字节（分钟:0.01V）: %s%s",
+                     (unsigned) id(g_bat_log_b).size(), (unsigned) id(g_bat_log).size(),
+                     id(g_bat_log_b).c_str(), id(g_bat_log).c_str());
+        - lambda: |-
+            ESP_LOGI("stallog", "stall log %u bytes: %s",
+                     (unsigned) id(g_stall_log).size(), id(g_stall_log).c_str());
+        - lambda: |-
+            ESP_LOGI("screenlog", "screen log %u bytes: %s",
+                     (unsigned) id(g_screen_log).size(), id(g_screen_log).c_str());
+        # GT911 配置诊断（只读）：0x8055 低 4 位 = 无触摸多久后自动进 Green
+        # 低功耗模式（0~15 秒），0x804D/0x804E = 模块开关。用来确认芯片当前
+        # 是否已经靠自动空闲降到 Green（3.3mA 档），还是仍停在 Normal
+        - lambda: |-
+            uint8_t reg[2] = {0x80, 0x47};
+            uint8_t cfg[16] = {0};
+            if ((int) id(i2c_bus)->write(0x5D, reg, 2) == 0 &&
+                (int) id(i2c_bus)->read(0x5D, cfg, sizeof(cfg)) == 0) {
+              ESP_LOGI("gt911cfg", "ver=%d msw1=%02X msw2=%02X lpctl=%02X refresh=%02X",
+                       cfg[0], cfg[6], cfg[7], cfg[14], cfg[15]);
+            } else {
+              ESP_LOGW("gt911cfg", "read config failed");
+            }
+        - component.update: scd41
+        # 开机对时：时间无效才开 WiFi，同步完立即关射频（见 net_boot_sync）
+        - script.execute: net_boot_sync
 
 # 本地覆盖的 st7701s 组件。相对内置版改了四处：
 #   1. loop() 不再每轮 restart，避免周期性打断 RGB DMA 导致画面上下跳动
@@ -137,9 +133,7 @@ external_components:
   - source:
       type: local
       path: components
-    # mqtt 也放本地：backend connect() 打了一行补丁（超时重连改为立即重连），
-    # 详见 components/mqtt/mqtt_backend_esp32.h；升级 ESPHome 不丢
-    components: [st7701s, pm_hold, mqtt]
+    components: [st7701s, pm_hold, miot_t3pro]
 
 esp32:
   board: esp32-s3-devkitc-1
@@ -178,6 +172,12 @@ pm_hold:
   on_wake:
     - script.execute: touch_check
 
+# ---------------- 米家 BLE：模拟米家智能温湿度计 3 Pro（MJWSD07MMC） ----------------
+# 读数由 1s 界面 lambda 喂入（SCD41 温/湿/CO₂，电量固定值）；绑定身份存 NVS 命名空间 t3pro
+miot_t3pro:
+  id: miot_t3pro_comp
+  battery: 90
+
 logger:
   level: INFO
   # 板载 USB 是 USB-Serial-JTAG，不走 UART0
@@ -195,74 +195,23 @@ wifi:
   id: wifi_comp
   ssid: !secret wifi_ssid
   password: !secret wifi_password
-  # NONE：开窗首连 SYN 丢包与 modem 省电无关（NONE 下仍复现，Windows/手机热点均如此）；
-  # 保留 NONE 只为少一个变量。射频只在清醒或开窗时通电；
-  # 真正省电靠熄屏时的射频占空比调度（radio_window，每 10 分钟开一个 6~22 秒的窗口）
+  # 平时射频不上电：开机若时间无效（无 RTC 电池）才开一次对时窗口（net_boot_sync）；
+  # 需要 OTA/对时 时在设置页手动开「联网维护」窗口（5 分钟，见 net_window）。
+  # enable_on_boot: false → 首次 enable() 前 WiFi 驱动不分配 ~64KB 内部 RAM，
+  # 这部分内存要留给 BLE（NimBLE 控制器初始化要 ~30KB 连续块）。
+  enable_on_boot: false
   power_save_mode: NONE
-  # 开机跳过全信道扫描，直连已存 SSID，省掉几秒的搜网高功率
   fast_connect: true
-  # DHCP 不给 DNS 时（如 Windows 移动热点）连上后补公共解析器；
-  # 家里路由器正常下发 DNS 就不动作，换网不用改配置
-  on_connect:
-    - lambda: ensure_dns_fallback();
-  # 意外掉线记一笔（含被 AP 拒绝后重连成功的情况），存 NVS。
-  # 熄屏时射频由占空比调度主动开关，不算断线
-  on_disconnect:
-    - lambda: |-
-        if (!id(g_asleep)) {
-          id(g_wifi_drop_cnt) = id(g_wifi_drop_cnt) + 1;
-          ESP_LOGW("wifilog", "wifi disconnected, total %u", (unsigned) id(g_wifi_drop_cnt));
-        }
-  ap:
-    ssid: "AirQuality Fallback"
-    password: "airquality"
-
-captive_portal:
-
-# ---------------- 网页看数据 ----------------
-# local: true 把前端内嵌进固件（v3 约 78KB），不依赖 oi.esphome.io CDN，国内也能打开。
-# 注意：浏览器开着页面时会持续轮询，WiFi 一直醒着，会吃掉 LIGHT sleep 的省电收益。
-# 与 captive_portal 共用同一个 web_server_base，不冲突。
-web_server:
-  port: 80
-  version: 3
-  local: true
+  reboot_timeout: 0s
 
 # ---------------- 时间（顶栏时钟 / 趋势轴标签） ----------------
-# 没接 RTC 电池，断电后靠 SNTP；没同步到时间时显示 --:--
+# 没接 RTC 电池，断电后靠 SNTP；没同步到时间时显示 --:--。
+# SNTP 在 WiFi 连上的那一刻自动同步（WiFi 只在开机对时 / 联网维护窗口里开）。
 
 time:
   - platform: sntp
     id: sntp_time
     timezone: Asia/Shanghai
-
-# ---------------- 巴法云 MQTT ----------------
-# 巴法云：client_id / username / password 都填私钥
-# discovery 关闭，避免 ESPHome 往巴法云发 homeassistant 自动发现主题
-mqtt:
-  id: mqtt_client
-  # 域名直连：r8 的立即重连补丁已消除"失败后白等 10 秒"的放大效应，
-  # DNS 偶发失败（0x8001）最多多一次秒级重试，不会拖慢窗口；
-  # 用域名可在巴法云换 IP 时自愈，避免硬编码 IP 失效后设备静默失联
-  broker: bemfa.com
-  port: 9501
-  username: !secret bemfa_key
-  password: !secret bemfa_key
-  client_id: !secret bemfa_key
-  topic_prefix: "airquality"
-  discovery: false
-  # keepalive 拉长到 120s：心跳包少了，射频唤醒次数跟着少
-  keepalive: 120s
-  # 连不上 broker 时不要自动重启（默认 15 分钟）。
-  # 这台设备本地采集 + 屏幕显示，网络只是上报通道；WiFi 恢复后 ESPHome
-  # 会自动重连 WiFi 和 MQTT，不需要靠重启恢复。开着的话路由器重启或
-  # 信号波动都会让设备莫名其妙重启，屏幕自己亮起、趋势图短暂中断。
-  reboot_timeout: 0s
-  # 连上巴法云时把本次复位原因打进日志：
-  # 1 上电 / 3 软件重启 / 4 崩溃 / 5 中断看门狗 / 6 任务看门狗 / 9 供电掉压 / 11 USB
-  on_connect:
-    - lambda: |-
-        ESP_LOGI("boot", "mqtt on_connect: reset_reason=%d", (int)esp_reset_reason());
 
 globals:
   - id: g_co2
@@ -275,14 +224,14 @@ globals:
     restore_value: true
     max_restore_data_length: 254
     initial_value: '""'
-  # 亮/熄屏事件："L分钟来源; D分钟;"（来源 T=触摸 M=运动 ?=未知），存 NVS、开机打印。
+  # 亮/熄屏事件："L分钟来源; D分钟;"（来源 T=触摸；M=运动为旧版遗留值），存 NVS、开机打印。
   # 用来核对"屏幕实际醒着多久"——熄屏功耗的大头是屏幕，亮得比预期多就是耗电元凶。
   - id: g_screen_log
     type: std::string
     restore_value: yes
     max_restore_data_length: 254
     initial_value: '""'
-  # 本次点亮是谁触发的：0 未知 / 1 触摸 / 2 运动，供上面的记录使用
+  # 本次点亮是谁触发的：1 触摸（2=运动为旧版遗留值），供上面的记录使用
   - id: g_wake_src
     type: int
     initial_value: '0'
@@ -308,46 +257,10 @@ globals:
     restore_value: yes
     max_restore_data_length: 254
     initial_value: '""'
-  # WiFi 上电重试计数（见 wifi_retry，最多 5 次）
-  - id: g_wifi_try
-    type: uint8_t
-    initial_value: '0'
-  # WiFi 稳定性统计：累计断线次数 + 累计离线分钟（开机 2 分钟后才开始计，
-  # 避开启动握手）。重连是高功耗事件（~100mA × 数秒），夜里频繁掉线会明显
-  # 拉高平均电流；开机打印，看两次开机之间的差值即可判断这段运行稳不稳。
-  - id: g_wifi_drop_cnt
-    type: uint32_t
-    restore_value: yes
-    initial_value: '0'
-  - id: g_wifi_off_min
-    type: uint32_t
-    restore_value: yes
-    initial_value: '0'
-  # 夜间关射频（0:00~6:00）：WiFi 实测约 9mA，是熄屏后剩下最大的一块。
-  # true 表示当前处于夜间关网窗口，用来跳过离线统计/MQTT 推送和恢复网络
-  - id: g_net_night
+  # 联网维护窗口是否开启（设置页「联网维护」按钮，见 net_window 脚本）
+  - id: g_net_win
     type: bool
     initial_value: 'false'
-  # 射频占空比调度：上次同步窗口结束的时刻（millis 基准），熄屏后每 10 分钟开窗一次
-  - id: g_last_win_ms
-    type: uint32_t
-    initial_value: '0'
-  # 窗口各步计时（0=该步没等到）
-  - id: g_win_open_ms
-    type: uint32_t
-    initial_value: '0'
-  - id: g_win_wifi_ms
-    type: uint32_t
-    initial_value: '0'
-  - id: g_win_mqtt_ms
-    type: uint32_t
-    initial_value: '0'
-  # 开窗计时黑匣子："uptime分钟:wifi_ms,mqtt_ms,total_ms;" 追加，超长丢最旧
-  - id: g_win_log
-    type: std::string
-    restore_value: true
-    max_restore_data_length: 254
-    initial_value: '""'
   # 心跳：每 5 分钟把当前运行秒数写进 NVS，重启后据此推算上次跑了多久
   - id: g_uptime_mark
     type: uint32_t
@@ -376,7 +289,7 @@ globals:
   - id: g_ref_ppm
     type: uint16_t
     initial_value: '1000'
-  # 最后一次触摸/运动的时间戳，用于统一计算熄屏超时
+  # 最后一次触摸的时间戳，用于统一计算熄屏超时
   - id: g_active_ms
     type: uint32_t
     initial_value: '0'
@@ -401,7 +314,7 @@ globals:
   - id: g_ui_force
     type: bool
     initial_value: 'true'
-  # 低电保护已触发：点亮屏幕的脚本必须遵守，否则一触摸/拿起就会把屏又点亮
+  # 低电保护已触发：点亮屏幕的脚本必须遵守，否则一触摸就会把屏又点亮
   - id: g_lowbat
     type: bool
     initial_value: 'false'
@@ -465,18 +378,12 @@ light:
     gamma_correct: 1.0
 
 # ---------------- 亮屏 / 熄屏 ----------------
-# 拿起（moving 置真）或触摸都调这个脚本：点亮背光，然后每 500ms 检查一次，
-# 只要"还在动"或"距上次活动不足 g_sleep_s 秒"就继续亮，否则熄屏。
+# 触摸调这个脚本：点亮背光，然后每 500ms 检查一次，
+# 距上次触摸不足 g_sleep_s 秒就继续亮，否则熄屏。
 # g_sleep_s == 0 表示常亮，脚本直接不启动倒计时。
-# mode: restart —— 任何新活动都会打断当前等待并重新开始计时。
+# mode: restart —— 新的触摸会打断当前等待并重新开始计时。
 
 button:
-  - platform: template
-    name: "wifi off 60min test"
-    id: btn_wifi_off_test
-    entity_category: diagnostic
-    on_press:
-      - script.execute: wifi_off_test
   - platform: template
     name: "diag dump"
     id: btn_diag_dump
@@ -486,126 +393,20 @@ button:
           pm_diag_report();
           ESP_LOGI("batcurve", "A:%s", id(g_bat_log).c_str());
           ESP_LOGI("batcurve", "B:%s", id(g_bat_log_b).c_str());
-          ESP_LOGI("wincurve", "W:%s", id(g_win_log).c_str());
           ESP_LOGI("boot", "hist=%s", id(g_boot_log).c_str());
+  - platform: template
+    name: "mijia unbind"
+    id: btn_mijia_unbind
+    entity_category: diagnostic
+    on_press:
+      - lambda: id(miot_t3pro_comp)->factory_reset();
 
 script:
-  # 临时诊断：关射频 60 分钟后自动恢复，对照耗电
-  - id: wifi_off_test
-    then:
-      - lambda: |-
-          ESP_LOGW("wtest", "wifi off 60min test start");
-          id(wifi_comp)->disable();
-      - delay: 3600s
-      - lambda: |-
-          ESP_LOGW("wtest", "wifi off test end, re-enable");
-          id(wifi_comp)->enable();
-  # 熄屏射频占空比调度 —— 实测耗电几乎全部来自射频保持连接：同一块电池连着热点约
-  # -70~-100mV/小时，关掉射频整小时电压零下降。熄屏后默认断射频，每 10 分钟开约
-  # 5 秒窗口上报巴法云；亮屏立即恢复常连；USB 连着（开发场景）保持常开。
-  - id: radio_window
-    mode: single
-    then:
-      # 守卫必须放外层 if：lambda 里的 return 只退出该 lambda，包裹整段才能真正放弃本次窗口
-      - if:
-          condition:
-            lambda: |-
-              if (!id(g_asleep) || id(g_net_night)) return false;
-              if (id(pm_hold_cmp)->is_usb_attached()) return false;
-              // g_net_night 要等 600s 刻度才翻转，跨零点的窗口按钟面直接拦
-              auto t = id(sntp_time).now();
-              if (t.is_valid() && t.hour < 6) return false;
-              return true;
-          then:
-            - lambda: |-
-                id(g_win_open_ms) = millis();
-                id(g_win_wifi_ms) = 0;
-                id(g_win_mqtt_ms) = 0;
-                id(wifi_comp)->enable();
-                ESP_LOGI("wifilog", "radio window: on");
-            - wait_until:
-                condition:
-                  lambda: "return id(wifi_comp)->is_connected();"
-                timeout: 15s
-            - lambda: |-
-                if (id(wifi_comp)->is_connected()) id(g_win_wifi_ms) = millis();
-            # 刚入网后短暂避开首批下行帧丢包高发期；丢了也有立即重连兜底
-            - delay: 1s
-            - lambda: id(mqtt_client)->enable();
-            # 正常情况下本步 ~0.1s；10s 超时足够覆盖偶发重试，坏网时少空转
-            - wait_until:
-                condition:
-                  lambda: "return id(mqtt_client)->is_connected();"
-                timeout: 10s
-            - lambda: |-
-                if (id(mqtt_client)->is_connected()) id(g_win_mqtt_ms) = millis();
-            # 等 MQTT 会话稳定再发布
-            - delay: 1s
-            - script.execute: bemfa_push
-            # 汇总日志和 NVS 写入放在关射频之前，后面隔 1.5 秒让日志/发布报文送出再关
-            - lambda: |-
-                // 窗口各步耗时：wifi/mqtt 相对开窗时刻，-1 表示超时没等到
-                int w = id(g_win_wifi_ms)
-                            ? (int) (id(g_win_wifi_ms) - id(g_win_open_ms))
-                            : -1;
-                int m = id(g_win_mqtt_ms)
-                            ? (int) (id(g_win_mqtt_ms) - id(g_win_open_ms))
-                            : -1;
-                int t = (int) (millis() - id(g_win_open_ms));
-                // DNS 探针已撤：同步解析曾在热点半死时把主循环卡死 ~186s，字段恒定 -1 保持记录格式
-                int d = -1;
-                ESP_LOGI("wifilog",
-                         "radio window: wifi=%dms mqtt=%dms dns=%dms total=%dms",
-                         w, m, d, t);
-                ESP_LOGI("wifilog",
-                         "radio window: boot hist=%s",
-                         id(g_boot_log).c_str());
-                std::string &s = id(g_win_log);
-                char rec[28];
-                snprintf(rec, sizeof(rec), "%u:%d,%d,%d,%d;",
-                         (unsigned) (millis() / 60000), w, m, d, t);
-                s += rec;
-                while (s.size() > 230) {
-                  size_t p = s.find(';');
-                  if (p == std::string::npos) break;
-                  s.erase(0, p + 1);
-                }
-            - delay: 1500ms
-            - lambda: |-
-                id(g_last_win_ms) = millis();
-                // 窗口期间被点亮或进入夜间：保持射频现状，由对应流程处理
-                if (!id(g_asleep) || id(g_net_night)) return;
-                if (id(pm_hold_cmp)->is_usb_attached()) return;
-                id(mqtt_client)->disable();
-                id(wifi_comp)->disable();
-                ESP_LOGI("wifilog", "radio window: off");
-  # 巴法云 004 数据上报；射频窗口和 600 秒定时器共用
-  - id: bemfa_push
-    then:
-      - if:
-          condition:
-            lambda: 'return id(co2_sensor).has_state();'
-          then:
-            - mqtt.publish:
-                topic: esp32air004
-                payload: !lambda |-
-                  char buf[48];
-                  // 数据超时：开关位报 off，远端能看出传感器已失效，
-                  // 不会把最后一组旧值当新鲜数据一直读
-                  bool stale = id(g_last_ok_ms) != 0 &&
-                               (millis() - id(g_last_ok_ms)) > 420000UL;
-                  if (stale) {
-                    snprintf(buf, sizeof(buf), "#%.1f#%.1f#off", id(g_temp), id(g_hum));
-                  } else {
-                    snprintf(buf, sizeof(buf), "#%.1f#%.1f#on###%.0f",
-                             id(g_temp), id(g_hum), id(g_co2));
-                  }
-                  return std::string(buf);
   - id: screen_wake
     mode: restart
     then:
       - lambda: id(g_dimmed) = false;
-      # 低电保护期间不再点亮：触摸/拿起只维持熄屏，避免低电时被反复点亮
+      # 低电保护期间不再点亮：触摸只维持熄屏，避免低电时被反复点亮
       - if:
           condition:
             lambda: "return id(g_lowbat);"
@@ -619,6 +420,7 @@ script:
                   - delay: 600ms
                   - lambda: |-
                       id(g_asleep) = true;
+                      id(miot_t3pro_comp)->set_screen_on(false);
                       id(lcd)->panel_sleep_in();
                       char e[12];
                       snprintf(e, sizeof(e), "D%u;", (unsigned) (millis() / 60000));
@@ -632,20 +434,16 @@ script:
                       // 先关触摸中断：入睡期间 INT 会跳变，别让驱动收到假触摸
                       id(pm_hold_cmp)->disable_touch_irq();
                       id(lcd)->panel_stop();
-                      if (!id(pm_hold_cmp)->is_usb_attached()) {
-                        id(mqtt_client)->disable();
-                        id(wifi_comp)->disable();
-                      }
                       id(pm_hold_cmp)->cpu_sleep();
             - script.stop: screen_wake
       # 只在真正从熄屏状态唤醒时才恢复主频并继续渲染。
-      # 亮屏期间每次触摸/运动都会 restart 本脚本，若无条件 resume，
+      # 亮屏期间每次触摸都会 restart 本脚本，若无条件 resume，
       # 每次触摸都会整屏 invalidate 重绘一遍，反而更费电。
       - if:
           condition:
             lambda: "return id(g_asleep);"
           then:
-            # 让出当前 loop 再干活：面板重建约 150ms，不能留在触摸/运动组件的
+            # 让出当前 loop 再干活：面板重建约 150ms，不能留在触摸组件的
             # 回调里同步执行，否则会触发 "component took a long time" 警告
             - delay: 1ms
             - lambda: |-
@@ -662,12 +460,8 @@ script:
                 }
                 id(g_wake_fail) = false;
                 id(g_asleep) = false;
+                id(miot_t3pro_comp)->set_screen_on(true);
                 id(g_ui_force) = true;
-                // 亮屏立即恢复射频常连（夜间窗口除外）
-                if (!id(g_net_night)) {
-                  id(mqtt_client)->enable();
-                  id(wifi_comp)->enable();
-                }
                 // 芯片已回 Normal，恢复触摸驱动的中断（浅睡时被电平唤醒关掉了）
                 id(pm_hold_cmp)->restore_touch_irq();
                 id(lcd)->panel_sleep_out();
@@ -695,15 +489,13 @@ script:
           then:
             - while:
                 condition:
-                  or:
-                    - binary_sensor.is_on: motion_moving
-                    - lambda: "return (millis() - id(g_active_ms)) < (uint32_t)id(g_sleep_s) * 1000UL;"
+                  lambda: "return (millis() - id(g_active_ms)) < (uint32_t)id(g_sleep_s) * 1000UL;"
                 then:
                   # 熄屏前 3 秒开始渐暗，给一个"要黑了"的预告
                   - if:
                       condition:
                         lambda: |-
-                          return !id(g_lowbat) && !id(g_dimmed) && !id(motion_moving).state &&
+                          return !id(g_lowbat) && !id(g_dimmed) &&
                                  id(g_sleep_s) > 4 &&
                                  (millis() - id(g_active_ms)) >= ((uint32_t)id(g_sleep_s) - 3) * 1000UL;
                       then:
@@ -723,6 +515,7 @@ script:
             # 唤醒时 panel_start() 重建即可，不用重发初始化序列。
             - lambda: |-
                 id(g_asleep) = true;
+                id(miot_t3pro_comp)->set_screen_on(false);
                 id(lcd)->panel_sleep_in();
                 char e[12];
                 snprintf(e, sizeof(e), "D%u;", (unsigned) (millis() / 60000));
@@ -733,11 +526,6 @@ script:
             - lambda: |-
                 id(pm_hold_cmp)->disable_touch_irq();
                 id(lcd)->panel_stop();
-                // 熄屏默认断射频，改由 10 分钟占空比窗口上报（USB 开发场景除外）
-                if (!id(pm_hold_cmp)->is_usb_attached()) {
-                  id(mqtt_client)->disable();
-                  id(wifi_comp)->disable();
-                }
                 id(pm_hold_cmp)->cpu_sleep();
 
   # 熄屏期间的触摸检查：静息时靠 pm_hold 的 GPIO 低电平唤醒（见 pm_hold 配置），
@@ -769,37 +557,88 @@ script:
                 id(g_active_ms) = millis();
             - script.execute: screen_wake
 
-  # 上电连 WiFi：每 60 秒算一次尝试，最多 5 次（共约 5 分钟）。
-  # 期间 ESPHome 自己每 ~10 秒重试一次，这里只负责"什么时候放弃"。
-  # 放弃时把射频和 MQTT 都关掉：电池供电下无限重连要白烧 20~40mA，日志也刷屏。
-  # 想再试就断电重插。两个数字（60s / 5 次）就是这里的旋钮。
-  - id: wifi_retry
+  # 开机对时：没接 RTC 电池，断电后时间无效才开一次 WiFi 让 SNTP 同步；
+  # 时间已有效（软重启）直接返回，射频不开。
+  - id: net_boot_sync
     mode: single
     then:
-      - lambda: id(g_wifi_try) = 0;
-      - while:
-          condition:
-            lambda: "return !id(wifi_comp)->is_connected() && id(g_wifi_try) < 5;"
-          then:
-            - delay: 60s
-            - if:
-                condition:
-                  lambda: "return !id(wifi_comp)->is_connected();"
-                then:
-                  - lambda: |-
-                      id(g_wifi_try)++;
-                      ESP_LOGW("wifi_retry", "第 %u/5 次未连上", (unsigned) id(g_wifi_try));
       - if:
           condition:
-            lambda: "return !id(wifi_comp)->is_connected();"
+            lambda: "return !id(sntp_time).now().is_valid();"
           then:
-            - logger.log:
-                level: WARN
-                format: "5 次都未连上，关闭射频和 MQTT，不再重试"
             - lambda: |-
-                // 先关 MQTT：它有自己的重连定时器，射频关了它还会每 10 秒试解析域名
-                id(mqtt_client)->disable();
-                id(wifi_comp)->disable();
+                ESP_LOGI("net", "no time yet, open wifi for sntp");
+                id(wifi_comp)->enable();
+            - wait_until:
+                condition:
+                  lambda: "return id(sntp_time).now().is_valid();"
+                timeout: 45s
+            - lambda: |-
+                auto t = id(sntp_time).now();
+                if (t.is_valid()) {
+                  ESP_LOGI("net", "sntp ok %04d-%02d-%02d %02d:%02d, wifi off",
+                           t.year, t.month, t.day_of_month, t.hour, t.minute);
+                } else {
+                  ESP_LOGW("net", "sntp timeout, wifi off");
+                }
+                // 用户正好开着联网维护窗口时别把它关掉
+                if (!id(g_net_win)) id(wifi_comp)->disable();
+
+  # 设置页「联网维护」窗口：开启后 WiFi 连 5 分钟（OTA / 对时），
+  # 期间再点一次立即关闭；到点自动关。g_net_win 是窗口开关也是按钮状态。
+  - id: net_window
+    mode: single
+    then:
+      - lambda: |-
+          id(g_net_win) = true;
+          id(wifi_comp)->enable();
+          lv_label_set_text(id(net_state), "连接中");
+      - wait_until:
+          condition:
+            lambda: "return id(wifi_comp)->is_connected();"
+          timeout: 20s
+      - if:
+          condition:
+            lambda: "return !id(g_net_win);"
+          then:
+            - script.stop: net_window
+      - lambda: |-
+          if (id(wifi_comp)->is_connected()) {
+            char buf[24];
+            auto ips = id(wifi_comp)->wifi_sta_ip_addresses();
+            ips[0].str_to(buf);
+            ESP_LOGI("net", "window open, connected ip=%s", buf);
+            lv_label_set_text(id(net_state), "已联网");
+          } else {
+            ESP_LOGW("net", "window open, not connected yet");
+            lv_label_set_text(id(net_state), "未连接");
+          }
+      - repeat:
+          count: 56
+          then:
+            - delay: 5s
+            - if:
+                condition:
+                  lambda: "return !id(g_net_win);"
+                then:
+                  - script.stop: net_window
+            - if:
+                condition:
+                  lambda: "return id(wifi_comp)->is_connected();"
+                then:
+                  - lambda: |-
+                      if (strcmp(lv_label_get_text(id(net_state)), "已联网") != 0) {
+                        char buf[24];
+                        auto ips = id(wifi_comp)->wifi_sta_ip_addresses();
+                        ips[0].str_to(buf);
+                        ESP_LOGI("net", "late connected ip=%s", buf);
+                        lv_label_set_text(id(net_state), "已联网");
+                      }
+      - lambda: |-
+          id(g_net_win) = false;
+          id(wifi_comp)->disable();
+          lv_label_set_text(id(net_state), "已关闭");
+          ESP_LOGI("net", "window timeout, wifi off");
 
   # 把持久化的设置同步到界面控件（开机 + 每次修改后调用）
   - id: sync_settings_ui
@@ -951,35 +790,6 @@ touchscreen:
             - lambda: id(g_wake_src) = 1;
             - script.execute: screen_wake
 
-# ---------------- 加速度计：拿起亮屏 ----------------
-# QMI8658 挂在同一条 I2C 上（0x6B）。motion 平台的 moving 传感器在检测到
-# 加速度/角速度突变时置 true，之后持续 duration 无变化再置 false。
-# 这里只用它判断"是否还在动"，熄屏计时交给 screen_wake 脚本。
-
-motion:
-  - platform: qmi8658
-    id: imu
-    address: 0x6B
-    # 运动检测需要高频采样，官方建议 ≤100ms
-    update_interval: 100ms
-
-binary_sensor:
-  - platform: motion
-    motion_id: imu
-    type: moving
-    id: motion_moving
-    internal: true
-    # moving 判据：相邻采样加速度差 > threshold，或角速度差 > threshold×50。
-    # 取 1.0 → 加速度 1.0g / 角速度 50°/s。
-    # 实测：静置 <0.035g、环境干扰 w≈16°/s、敲桌子几乎无转动、
-    # 拿起时角速度可到 137°/s，所以 50°/s 能把敲桌子和拿起分开。
-    threshold: 1.0
-    duration: 30s
-    on_press:
-      - lambda: id(g_active_ms) = millis();
-      - lambda: id(g_wake_src) = 2;
-      - script.execute: screen_wake
-
 # ---------------- 传感器 ----------------
 
 sensor:
@@ -1012,8 +822,8 @@ sensor:
     # 这是唯一能真正做到"按间隔测一次"的模式——low_power_periodic 是硬件固定
     # 30 秒一轮，改不了；periodic 则是 5 秒一轮、加热丝几乎常开。
     measurement_mode: single_shot
-    # 每 5 分钟触发一次测量（测量本身约 5 秒，读数在轮询后第 5 秒才出）
-    update_interval: 300s
+    # 每 10 分钟触发一次测量（测量本身约 5 秒，读数在轮询后第 5 秒才出）
+    update_interval: 600s
 
   # 电池电压：板载 200k/100k 分压 1/3 接到 GPIO4（ADC1_CH3，不受 WiFi 影响）
   # 系数取自微雪官方 demo BAT_Driver.cpp：×3.0，0.992857 是它的校准偏移
@@ -1052,7 +862,7 @@ font:
     size: 22
     bpp: 4
     glyphs:
-      - "仪表趋势模拟清新尚头蒙最高平均低得儿°建议通风现在设置×屏幕亮度自动息秒常提醒阈值传感器基线校准手操作达到后示完成已知浓且空气稳定时执行参考环境，可靠取消确认还中闷慌憋不了危！数据超请先勾选下发"
+      - "仪表趋势模拟清新尚头蒙最高平均低得儿°建议通风现在设置×屏幕亮度自动息秒常提醒阈值传感器基线校准手操作达到后示完成已知浓且空气稳定时执行参考环境，可靠取消确认还中闷慌憋不了危！数据超请先勾选下发关闭连接联网未维护"
       - " %-.0123456789:COmp"
 
   # 数字专用（CO2 读数 / 温湿度 / 时钟 / 参考浓度）
@@ -1090,9 +900,9 @@ lvgl:
   touchscreens:
     - touch
   color_depth: 16
-  # 25% ≈ 154KB。试过 50%：flush 一次要往 PSRAM 写 307KB，跟屏幕扫描抢带宽，
-  # 表现为卡顿，已退回。
-  buffer_size: 25%
+  # 12.5% ≈ 77KB，分配在内部 RAM（渲染快）。25%（154KB）内部放不下会挤掉 BLE 控制器的
+  # 内存；放 PSRAM 渲染又会卡（实测：页面切换明显变慢）；50% 更卡。
+  buffer_size: 12.5%
   log_level: WARN
   bg_color: 0x000000
   bg_opa: COVER
@@ -1580,7 +1390,7 @@ lvgl:
             - obj:
                 id: settings_panel
                 width: 100%
-                height: 500
+                height: 600
                 bg_color: 0x0F171D
                 bg_opa: COVER
                 border_width: 1
@@ -1834,6 +1644,49 @@ lvgl:
                             x: 20
                         - label:
                             text: "手动操作"
+                            text_font: cn22
+                            text_color: 0x9DB0B9
+                            align: RIGHT_MID
+                            x: -20
+
+                  # ---- 联网维护：点一下开 WiFi 5 分钟（OTA / 对时），再点关闭 ----
+                  - obj:
+                      id: btn_net
+                      width: 432
+                      height: 66
+                      radius: 16
+                      bg_color: 0x141F27
+                      bg_opa: COVER
+                      border_width: 1
+                      border_color: 0x30424B
+                      pad_all: 0
+                      scrollable: false
+                      align: TOP_MID
+                      y: 502
+                      on_click:
+                        - lambda: id(g_active_ms) = millis();
+                        - if:
+                            condition:
+                              lambda: "return id(g_net_win);"
+                            then:
+                              - script.stop: net_window
+                              - lambda: |-
+                                  id(g_net_win) = false;
+                                  id(wifi_comp)->disable();
+                                  lv_label_set_text(id(net_state), "已关闭");
+                                  ESP_LOGI("net", "window closed by user, wifi off");
+                            else:
+                              - script.execute: net_window
+                      widgets:
+                        - label:
+                            text: "联网维护"
+                            text_font: cn22
+                            text_color: 0xE8F1F4
+                            align: LEFT_MID
+                            x: 20
+                        - label:
+                            id: net_state
+                            text: "已关闭"
                             text_font: cn22
                             text_color: 0x9DB0B9
                             align: RIGHT_MID
@@ -2192,10 +2045,12 @@ interval:
             hum  = id(hum_sensor).state;
           }
 
-          // 缓存最新值，供 MQTT 发布
+          // 缓存最新值，供界面和米家 BLE 使用
           id(g_co2)  = co2;
           id(g_temp) = temp;
           id(g_hum)  = hum;
+          // 同步给米家 BLE（温湿度计 3 Pro 模拟，广播每 1.5s 轮换读这组值）
+          id(miot_t3pro_comp)->set_readings(temp, hum, co2);
 
           // ---- 趋势历史：从 NVS 恢复 ----
           // 空槽记成 NaN，表示"这段时间没有数据"，不能拿当前值冒充
@@ -2354,11 +2209,11 @@ interval:
           static uint32_t last_probe_ms = 0;
           static bool silent_logged = false;
           static int last_werr = -1, last_rerr = -1, last_raw = -1;
-          // 盲区修复：从未读到过（g_last_ok_ms==0）也纳入诊断，以开机 7 分钟为界。
+          // 盲区修复：从未读到过（g_last_ok_ms==0）也纳入诊断，以开机 12 分钟为界。
           // 不能再看 sim——虚焊时 sim 一直为真，旧条件会把诊断整体屏蔽。
           bool sensor_seen = id(g_last_ok_ms) != 0;
-          bool sensor_silent = sensor_seen ? (millis() - id(g_last_ok_ms) > 420000UL)
-                                           : (millis() > 420000UL);
+          bool sensor_silent = sensor_seen ? (millis() - id(g_last_ok_ms) > 720000UL)
+                                           : (millis() > 720000UL);
           auto stall_append = [](const char *ent) {
             std::string s = id(g_stall_log) + ent;
             if (s.size() > 250) s = s.substr(s.find(';', s.size() - 250) + 1);
@@ -2427,9 +2282,9 @@ interval:
           // 否则每秒都会 invalidate 一次，LVGL 白白重绘 + 往 PSRAM 搬 614KB。
           if (id(g_asleep)) return;
 
-          // 数据超时：传感器 300 秒一个样本，超过 420 秒（漏一个周期）才算断
+          // 数据超时：传感器 600 秒一个样本，超过 720 秒（漏一个周期）才算断
           bool stale = !sim && id(g_last_ok_ms) != 0 &&
-                       (millis() - id(g_last_ok_ms)) > 420000UL;
+                       (millis() - id(g_last_ok_ms)) > 720000UL;
 
           lv_color_t c, bg, bd;
           const char *level;
@@ -2608,45 +2463,3 @@ interval:
   - interval: 10min
     then:
       - lambda: pm_diag_report();
-  # 每 10 分钟：夜间关网调度 + 离线统计 + 往巴法云推一条数据。
-  # 巴法云规定 004（传感器）设备的消息格式必须是：
-  #   #温度#湿度#开关状态#空气质量#pm2.5#二氧化碳浓度
-  # 前面字段不能省，后面可以省，中间可以空但 # 不能少。
-  # 注意：往 004 主题发裸数字（比如 "946"）巴法云解析不了，米家同步过去是空设备。
-  - interval: 600s
-    then:
-      # 夜间关射频（0:00~6:00）。每 10 分钟对一次表，开机/重启发生在夜里也能自己进窗口
-      # （SNTP 没同步前不动）。白天结束夜间窗口时不直接开射频：熄屏交给占空比窗口，
-      # 亮屏由屏幕活动恢复
-      - lambda: |-
-          auto t = id(sntp_time).now();
-          if (!t.is_valid()) return;
-          bool night = t.hour < 6;
-          if (night && !id(g_net_night)) {
-            id(g_net_night) = true;
-            id(mqtt_client)->disable();
-            id(wifi_comp)->disable();
-            ESP_LOGI("wifilog", "night window: wifi off");
-          } else if (!night && id(g_net_night)) {
-            id(g_net_night) = false;
-            ESP_LOGI("wifilog", "night window: end");
-          }
-      # 离线分钟统计：只统计亮屏期间（熄屏的射频关闭是调度行为，不算离线）
-      - lambda: |-
-          if (!id(g_asleep) && !id(g_net_night) && millis() > 120000UL &&
-              !id(wifi_comp)->is_connected()) {
-            id(g_wifi_off_min) = id(g_wifi_off_min) + 10;
-          }
-      - if:
-          condition:
-            lambda: 'return !id(g_net_night) && id(mqtt_client)->is_connected();'
-          then:
-            - script.execute: bemfa_push
-  # 熄屏射频占空比调度：每 60 秒看一眼，满 10 分钟且仍熄屏就开一个同步窗口
-  - interval: 60s
-    then:
-      - if:
-          condition:
-            lambda: "return id(g_asleep) && !id(g_net_night) && (millis() - id(g_last_win_ms) >= 600000UL);"
-          then:
-            - script.execute: radio_window
