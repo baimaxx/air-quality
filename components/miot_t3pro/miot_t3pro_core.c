@@ -82,11 +82,9 @@ void miot_t3pro_log(int level, const char *tag, const char *fmt, ...)
 #define T3PRO_NAME     "MJWSD07MMC"
 #define ADV_PERIOD_MS  1500      /* 一轮 3 帧 ≈ 4.5s 走完；网关侧够密 */
 #define FRAME_SLOTS    3
-/* 熄屏省电：读数 5 分钟才变一次，没必要一直广播。熄屏后平时静默，
- * 只在「读数变化后的连播窗口」和「心跳窗口」里播（详见 adv_window_open）。 */
-#define ADV_BURST_MS    20000    /* 读数变化后连播时长（网关无 ACK，连播十几帧收稳） */
-#define ADV_BEAT_MS     60000    /* 静默期心跳间隔：维持网关/云端在线判定 */
-#define ADV_BEAT_LEN_MS 2000     /* 每次心跳持续时长（500ms 广播间隔下发 4 拍） */
+/* 熄屏省电：平时静默，只在「传感器每轮读数更新后的连播窗口」里播（详见 adv_window_open）。
+ * 没有单独的心跳广播：SCD41 每 10 分钟一轮读数就是天然的保活节拍。 */
+#define ADV_BURST_MS    20000    /* 读数更新后连播时长（网关无 ACK，连播十几帧收稳） */
 /* 独立命名空间：不得与 SDK 的 multi_dev 示例共用（见 t3pro_adv 注释） */
 #define NVS_NS         "t3pro"
 #define NVS_KEY_ID     "ident"
@@ -120,10 +118,8 @@ static uint32_t s_login_ms;     /* 本次登录完成时刻（F0 重发计时起
 static uint32_t s_rx_base;      /* 登录时的 App spec 帧计数 */
 static uint8_t  s_f0_retry;     /* 已补发的 F0 次数 */
 static uint32_t s_last_adv;     /* 上一次广播帧轮换时刻 */
-static bool     s_screen_on = true;  /* 亮屏=持续广播；熄屏=按需广播 */
-static uint32_t s_burst_ms;     /* 最近一次读数变化触发的连播起点 */
-static uint32_t s_beat_ms;      /* 本次心跳窗口起点 */
-static uint32_t s_next_beat;    /* 下一次心跳时刻 */
+static bool     s_screen_on = true;  /* 亮屏=持续广播；熄屏=只在每轮读数更新后连播 */
+static uint32_t s_burst_ms;     /* 最近一次（熄屏时）传感器周期喂数触发的连播起点 */
 
 static uint32_t now_ms(void) { return (uint32_t) (esp_timer_get_time() / 1000); }
 
@@ -345,12 +341,11 @@ static void adv_refresh(void)
 }
 
 /* 此刻是否该广播：亮屏、未绑定（待添加/附近设备要靠广播被发现）时一直播；
- * 熄屏后静默，只在读数变化后的连播窗口、以及 60s 心跳窗口里播。 */
+ * 熄屏后静默，只在传感器每轮读数喂进来后的连播窗口里播。 */
 static bool adv_window_open(uint32_t t)
 {
     if (s_screen_on || !s_auth.bound) return true;
-    if (s_burst_ms && t - s_burst_ms < ADV_BURST_MS) return true;
-    return t - s_beat_ms < ADV_BEAT_LEN_MS;
+    return s_burst_ms && t - s_burst_ms < ADV_BURST_MS;
 }
 
 /* ---------------- GAP 事件 ---------------- */
@@ -448,6 +443,13 @@ void miot_t3pro_core_set_readings(float temp_c, float hum_pct, float co2_ppm)
     int16_t  nt = (int16_t) lroundf(temp_c * 10.0f);
     uint8_t  nh = (uint8_t) lroundf(fminf(fmaxf(hum_pct, 0.0f), 100.0f));
     uint16_t nc = (uint16_t) lroundf(fminf(fmaxf(co2_ppm, 0.0f), 65535.0f));
+    /* 熄屏时调用方只在传感器出数那一拍喂数（每 10 分钟一轮）：每次都开连播窗口，
+     * 即使数值和上一轮相同也照播，网关/云端靠这 10 分钟一拍的广播保活 */
+    if (!s_screen_on) {
+        s_burst_ms = now_ms();
+        if (s_burst_ms == 0) s_burst_ms = 1;
+        t3log(2, "sensor cycle (asleep) -> adv burst %us", (unsigned) (ADV_BURST_MS / 1000));
+    }
     if (nt == v_temp && nh == v_hum && nc == v_co2) return;
     v_temp = nt;
     v_hum = nh;
@@ -455,28 +457,29 @@ void miot_t3pro_core_set_readings(float temp_c, float hum_pct, float co2_ppm)
     /* spec GET 读的是 t3pro 属性表缓存（原先只在建广播帧时刷新，手机连着时
      * 读数变了 GET 会拿到旧值），读数一变就同步过去 */
     t3pro_update((float) v_temp / 10.0f, v_hum, v_co2, v_batt);
-    if (!s_screen_on) {
-        /* 熄屏：新读数到来 → 开启连播窗口；连播结束后再重新起心跳计时 */
-        s_burst_ms = now_ms();
-        if (s_burst_ms == 0) s_burst_ms = 1;
-        s_next_beat = s_burst_ms + ADV_BURST_MS + ADV_BEAT_MS;
-        t3log(2, "readings changed (asleep) -> adv burst %us",
-                 (unsigned) (ADV_BURST_MS / 1000));
-    }
 }
 
 void miot_t3pro_core_set_screen_on(bool on)
 {
     if (on == s_screen_on) return;
     s_screen_on = on;
+    s_burst_ms = 0;
     if (on) {
         s_last_adv = 0;                 /* 亮屏立刻轮换一帧并起播 */
         t3log(2, "screen on -> adv continuous");
     } else {
-        s_next_beat = now_ms() + ADV_BEAT_MS;   /* 熄屏先静默，60s 后第一拍心跳 */
-        t3log(2, "screen off -> adv on demand (burst %us / beat %us)",
-                 (unsigned) (ADV_BURST_MS / 1000), (unsigned) (ADV_BEAT_MS / 1000));
+        t3log(2, "screen off -> adv quiet until next sensor cycle (burst %us)",
+                 (unsigned) (ADV_BURST_MS / 1000));
     }
+}
+
+/* 主循环该跑多快：2=亮屏或手机连着（界面/会话交互），1=仅广播轮换（熄屏连播窗口
+ * 或未绑定待添加），0=静默（只剩定时任务）。由组件映射成 loop_interval。 */
+int miot_t3pro_core_loop_mode(void)
+{
+    if (s_screen_on || gatt_miot_is_connected()) return 2;
+    if (!s_auth.bound || adv_window_open(now_ms())) return 1;
+    return 0;
 }
 
 void miot_t3pro_core_set_battery(uint8_t batt)
@@ -598,10 +601,6 @@ void miot_t3pro_core_poll(void)
         } else if (ble_gap_adv_active()) {
             ble_gap_adv_stop();
             t3log(2, "asleep -> adv stopped");
-        } else if ((int32_t) (t - s_next_beat) >= 0) {
-            s_beat_ms = t;
-            s_next_beat = t + ADV_BEAT_MS;
-            s_last_adv = 0;             /* 下一拍立刻轮换一帧发心跳 */
         }
     } else if (s_logged_in) {
         /* App 登录后迟迟不发任何 spec 帧（版本交换请求没来）：补发 F0 握手。

@@ -9,9 +9,9 @@
 
 - CO2 圆环仪表，四级配色，配温湿度与时钟
 - 8 小时趋势柱状图，每格 30 分钟，数据存 NVS 不丢
-- 触摸设置面板：亮度、自动息屏、通风阈值、传感器基线校准
+- 触摸设置面板：亮度、自动息屏、联网维护、传感器基线校准
 - 触摸屏幕唤醒，约 0.2 秒亮屏
-- 熄屏自动浅睡省电：销毁 RGB 面板释放浅睡锁、面板 sleep-in、CPU 40MHz；熄屏后蓝牙广播按需（读数变化后连播 20 秒 + 60 秒心跳）
+- 熄屏自动浅睡省电：销毁 RGB 面板释放浅睡锁、面板 sleep-in、CPU 40MHz；熄屏后周期任务对齐 SCD41 的 10 分钟测量周期（蓝牙只在每轮读数更新后连播 20 秒，其余时间射频与主循环静默）
 - 米家：模拟米家智能温湿度计 3 Pro（MJWSD07MMC），手机蓝牙直连 + 加密广播给网关上报
 - WiFi 默认关闭：断电冷启动开 45 秒窗口对时，OTA/配网走设置页「联网维护」5 分钟窗口
 
@@ -38,7 +38,7 @@ enclosure/           3D 打印外壳（源码 / STEP / STL / 说明）
 ## 编译烧录
 
 ```bash
-cp secrets.yaml.example secrets.yaml   # 填 WiFi 和巴法云私钥
+cp secrets.yaml.example secrets.yaml   # 填 WiFi 账号密码
 esphome run air-quality.yaml
 ```
 

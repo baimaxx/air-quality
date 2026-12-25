@@ -3,13 +3,14 @@
 #ifdef USE_ESP32
 
 #include "esphome/core/log.h"
+#include "esphome/core/wake.h"
 #include "driver/usb_serial_jtag.h"
 
 namespace esphome::pm_hold {
 
 static const char *const TAG = "pm_hold";
 // INT 一直停在事件电平超过这个时间就认为信号异常（驱动读不到、脚被短路等），
-// 关掉 GPIO 唤醒让浅睡能继续（不做轮询兜底：异常时靠运动唤醒点亮）
+// 关掉 GPIO 唤醒让浅睡能继续（不做轮询兜底：异常时靠触摸重新点按/重启恢复）
 static constexpr uint32_t TOUCH_STUCK_MS = 2000;
 
 void PMHold::setup() {
@@ -27,7 +28,29 @@ void PMHold::setup() {
     esp_sleep_enable_gpio_wakeup();
     ESP_LOGI(TAG, "touch wake on GPIO%d enabled (light sleep)", this->touch_int_gpio_);
   }
+#if defined(CONFIG_PM_LIGHT_SLEEP_CALLBACKS)
+  // 熄屏静默时主循环的 loop_interval 是分钟级，主任务阻塞在长超时里；
+  // 触摸把芯片从浅睡叫醒后不会自动解开那个等待，需要退出回调把它叫醒去跑 touch_check
+  esp_pm_sleep_cbs_register_config_t cbs = {};
+  cbs.exit_cb = on_light_sleep_exit_;
+  cbs.exit_cb_user_arg = this;
+  esp_err_t cb_err = esp_pm_light_sleep_register_cbs(&cbs);
+  if (cb_err != ESP_OK) {
+    ESP_LOGE(TAG, "light sleep exit callback register failed: %s", esp_err_to_name(cb_err));
+  }
+#endif
 }
+
+#if defined(CONFIG_PM_LIGHT_SLEEP_CALLBACKS)
+esp_err_t PMHold::on_light_sleep_exit_(int64_t sleep_time_us, void *arg) {
+  (void) sleep_time_us;
+  auto *self = static_cast<PMHold *>(arg);
+  if (self->touch_wake_armed_ && esp_sleep_get_wakeup_cause() == ESP_SLEEP_WAKEUP_GPIO) {
+    esphome::wake_loop_any_context();
+  }
+  return ESP_OK;
+}
+#endif
 
 void PMHold::arm_touch_wake_() {
   if (this->touch_int_gpio_ < 0 || this->touch_wake_armed_)

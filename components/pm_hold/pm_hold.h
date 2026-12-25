@@ -45,6 +45,9 @@ class PMHold : public Component {
  protected:
   void arm_touch_wake_();
   void disarm_touch_wake_();
+#if defined(CONFIG_PM_LIGHT_SLEEP_CALLBACKS)
+  static esp_err_t on_light_sleep_exit_(int64_t sleep_time_us, void *arg);
+#endif
 
   esp_pm_lock_handle_t cpu_lock_{nullptr};
   bool held_{false};

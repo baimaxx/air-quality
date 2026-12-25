@@ -33,8 +33,8 @@ esphome:
       then:
         # ---- 黑匣子：把本次复位原因追加进历史 ----
         # 条目格式 "复位原因/上次运行秒数"，逗号分隔，最多保留 20 条。
-        # 上次运行秒数来自 g_uptime_mark 的心跳（每 5 分钟写一次 NVS），
-        # 精度 ±5 分钟；条目里是 0 说明上次运行不足 5 分钟就复位了。
+        # 上次运行秒数来自 g_uptime_mark 的心跳（每 10 分钟写一次 NVS），
+        # 精度 ±10 分钟；条目里是 0 说明上次运行不足 10 分钟就复位了。
         - lambda: |-
             const int reason = (int) esp_reset_reason();
             const uint32_t last_up = id(g_uptime_mark);
@@ -139,6 +139,10 @@ esp32:
   board: esp32-s3-devkitc-1
   variant: esp32s3
   flash_size: 16MB
+  # 熄屏静默时主循环 60s 才跑一轮 component loop；睡眠由 ESPHome 按
+  # 2×WDT_FEED_INTERVAL(超时/5) 截成 24s 一拍喂狗。默认 5s 超时会被截成 2s 一拍，
+  # 醒来次数多 12 倍。代价：主循环真死锁时复位时间从 5s 变 60s。
+  watchdog_timeout: 60s
   # 240MHz：LVGL 渲染是纯 CPU 活，160MHz 下整屏重绘明显掉帧
   cpu_frequency: 240MHz
   framework:
@@ -148,6 +152,8 @@ esp32:
     # （Espressif 低功耗指南的推荐项）
     sdkconfig_options:
       CONFIG_ESP_WIFI_SLP_IRAM_OPT: "y"
+      # 让 pm_hold 能注册浅睡退出回调（熄屏慢循环时，GPIO 触摸唤醒后立刻叫醒主循环）
+      CONFIG_PM_LIGHT_SLEEP_CALLBACKS: "y"
 
 psram:
   mode: octal
@@ -173,7 +179,7 @@ pm_hold:
     - script.execute: touch_check
 
 # ---------------- 米家 BLE：模拟米家智能温湿度计 3 Pro（MJWSD07MMC） ----------------
-# 读数由 1s 界面 lambda 喂入（SCD41 温/湿/CO₂，电量固定值）；绑定身份存 NVS 命名空间 t3pro
+# 读数由刷新脚本 tick 在 SCD41 出数时喂入（温/湿/CO₂，电量固定值）；绑定身份存 NVS 命名空间 t3pro
 miot_t3pro:
   id: miot_t3pro_comp
   battery: 90
@@ -187,6 +193,11 @@ api:
   # 没有 HA / esphome logs 客户端连上来时不要自动重启。
   # 默认 15min 会在无客户端时周期重启，表现为屏幕自己亮起并回到「模拟」状态。
   reboot_timeout: 0s
+
+# 全局变量（restore_value）各自每 10 分钟检查一次并写入 RAM 缓冲，
+# 这里把合并落盘（NVS 刷写）也放到 10 分钟节拍（默认 60s 会每分钟叫醒主循环）
+preferences:
+  flash_write_interval: 10min
 
 ota:
   - platform: esphome
@@ -212,6 +223,9 @@ time:
   - platform: sntp
     id: sntp_time
     timezone: Asia/Shanghai
+    # 不做周期重同步：WiFi 平时关闭，冷启动/维护窗口连上时 SNTP 首次同步即可；
+    # 默认 15 分钟轮询会让定时器和 lwIP 的离线重试把芯片周期性叫醒
+    update_interval: never
 
 globals:
   - id: g_co2
@@ -222,6 +236,7 @@ globals:
   - id: g_boot_log
     type: std::string
     restore_value: true
+    update_interval: 10min
     max_restore_data_length: 254
     initial_value: '""'
   # 亮/熄屏事件："L分钟来源; D分钟;"（来源 T=触摸；M=运动为旧版遗留值），存 NVS、开机打印。
@@ -229,6 +244,7 @@ globals:
   - id: g_screen_log
     type: std::string
     restore_value: yes
+    update_interval: 10min
     max_restore_data_length: 254
     initial_value: '""'
   # 本次点亮是谁触发的：1 触摸（2=运动为旧版遗留值），供上面的记录使用
@@ -240,31 +256,35 @@ globals:
   - id: g_stall_log
     type: std::string
     restore_value: yes
+    update_interval: 10min
     max_restore_data_length: 254
     initial_value: '""'
-  # 耗电日志：每 15 分钟一条 "开机分钟:0.01V;"，存 NVS，重启时整段打印。
+  # 耗电日志：每 30 分钟一条 "开机分钟:0.01V;"，存 NVS，重启时整段打印。
   # ESPHome 的 string global 上限 254 字节（不是可选项，schema 写死），
-  # 一条约 9 字节 → 约 28 条 ≈ 7 小时，够看一整次放电。
+  # 一条约 10 字节 → 约 23 条 ≈ 11 小时，够看一整次放电。
   # ponytail: 254 字节天花板；要看更长的曲线就自己用 nvs_flash 存 blob，不值得为它加这套东西
   - id: g_bat_log
     type: std::string
     restore_value: yes
+    update_interval: 10min
     max_restore_data_length: 254
     initial_value: '""'
   # 耗电日志 B 段：A 段写满后整段挪过来，开机时 B+A 拼接打印，历史翻倍
   - id: g_bat_log_b
     type: std::string
     restore_value: yes
+    update_interval: 10min
     max_restore_data_length: 254
     initial_value: '""'
   # 联网维护窗口是否开启（设置页「联网维护」按钮，见 net_window 脚本）
   - id: g_net_win
     type: bool
     initial_value: 'false'
-  # 心跳：每 5 分钟把当前运行秒数写进 NVS，重启后据此推算上次跑了多久
+  # 心跳：每 10 分钟把当前运行秒数写进 NVS，重启后据此推算上次跑了多久
   - id: g_uptime_mark
     type: uint32_t
     restore_value: true
+    update_interval: 10min
     initial_value: '0'
   - id: g_temp
     type: float
@@ -274,11 +294,13 @@ globals:
   - id: g_bri
     type: float
     restore_value: true
+    update_interval: 10min
     initial_value: '0.10'
   # 自动息屏秒数，0 = 常亮
   - id: g_sleep_s
     type: uint16_t
     restore_value: true
+    update_interval: 10min
     initial_value: '30'
   # 校准参考浓度
   - id: g_ref_ppm
@@ -318,12 +340,14 @@ globals:
   - id: g_hist_str
     type: std::string
     restore_value: true
+    update_interval: 10min
     max_restore_data_length: 200
     initial_value: '""'
   # 最后一格写入时的 Unix 时间戳，用来算关机期间空了几格
   - id: g_hist_epoch
     type: uint32_t
     restore_value: true
+    update_interval: 10min
     initial_value: '0'
 
 # ---------------- 总线 ----------------
@@ -477,29 +501,45 @@ script:
       - light.turn_on:
           id: backlight
           brightness: !lambda "return id(g_bri);"
-      # g_sleep_s == 0 表示常亮：点亮后直接结束，不启动倒计时
+      # 亮屏刷新循环：g_sleep_s == 0（常亮）时一直循环，只刷新不倒计时；
+      # 否则距上次触摸超过 g_sleep_s 秒就退出循环去熄屏
+      - while:
+          condition:
+            lambda: |-
+              if (id(g_asleep)) return false;
+              if (id(g_sleep_s) == 0) return true;
+              return (millis() - id(g_active_ms)) < (uint32_t)id(g_sleep_s) * 1000UL;
+          then:
+            # 熄屏前 3 秒开始渐暗，给一个"要黑了"的预告
+            - if:
+                condition:
+                  lambda: |-
+                    return !id(g_lowbat) && !id(g_dimmed) &&
+                           id(g_sleep_s) > 4 &&
+                           (millis() - id(g_active_ms)) >= ((uint32_t)id(g_sleep_s) - 3) * 1000UL;
+                then:
+                  - lambda: id(g_dimmed) = true;
+                  - light.turn_on:
+                      id: backlight
+                      brightness: 15%
+                      transition_length: 2500ms
+            # 亮屏期间每秒跑一次刷新脚本（界面时钟/数值/电量）；熄屏后它只由
+            # 传感器出数触发，不再有 1s 定时器
+            - if:
+                condition:
+                  lambda: |-
+                    static uint32_t last_tick_ms = 0;
+                    if (millis() - last_tick_ms < 1000) return false;
+                    last_tick_ms = millis();
+                    return true;
+                then:
+                  - script.execute: tick
+            - delay: 500ms
+      # 常亮模式（g_sleep_s == 0）循环不会退出，这里跳过熄屏
       - if:
           condition:
-            lambda: "return id(g_sleep_s) != 0;"
+            lambda: "return id(g_sleep_s) != 0 && !id(g_asleep);"
           then:
-            - while:
-                condition:
-                  lambda: "return (millis() - id(g_active_ms)) < (uint32_t)id(g_sleep_s) * 1000UL;"
-                then:
-                  # 熄屏前 3 秒开始渐暗，给一个"要黑了"的预告
-                  - if:
-                      condition:
-                        lambda: |-
-                          return !id(g_lowbat) && !id(g_dimmed) &&
-                                 id(g_sleep_s) > 4 &&
-                                 (millis() - id(g_active_ms)) >= ((uint32_t)id(g_sleep_s) - 3) * 1000UL;
-                      then:
-                        - lambda: id(g_dimmed) = true;
-                        - light.turn_on:
-                            id: backlight
-                            brightness: 15%
-                            transition_length: 2500ms
-                  - delay: 500ms
             - light.turn_off:
                 id: backlight
                 transition_length: 500ms
@@ -634,6 +674,387 @@ script:
           id(wifi_comp)->disable();
           lv_label_set_text(id(net_state), "已关闭");
           ESP_LOGI("net", "window timeout, wifi off");
+
+  # 界面/数据刷新（原 1s interval）：
+  #   - 亮屏时由 screen_wake 的 500ms 循环每 1s 调一次（界面时钟/数值/电量）
+  #   - 熄屏时只在 SCD41 每轮出数后由 hum_sensor.on_value 触发一次
+  - id: tick
+    mode: single
+    then:
+      - lambda: |-
+          static bool bars_ready = false;
+          static uint32_t last_slot = 0;
+          static float hist[16] = {0};
+
+          // ---- 四级分级（边界：<800 清新 / 800~1000 尚可 /
+          //      1000~2000 通风 / >2000 头蒙），圆环、徽标、柱子共用 ----
+          auto level_of = [](float v, lv_color_t *c, lv_color_t *bg,
+                             lv_color_t *bd, const char **name) {
+            if (v < 800.0f) {
+              *c = lv_color_hex(0x37C98A); *bg = lv_color_hex(0x18382E);
+              *bd = lv_color_hex(0x27513F); *name = "清新";
+            } else if (v <= 1000.0f) {
+              *c = lv_color_hex(0xA8C95C); *bg = lv_color_hex(0x303B20);
+              *bd = lv_color_hex(0x566632); *name = "尚可";
+            } else if (v <= 2000.0f) {
+              *c = lv_color_hex(0xEE9650); *bg = lv_color_hex(0x3D2C20);
+              *bd = lv_color_hex(0x65432B); *name = "通风";
+            } else {
+              *c = lv_color_hex(0xF06455); *bg = lv_color_hex(0x41262A);
+              *bd = lv_color_hex(0x713C40); *name = "头蒙";
+            }
+          };
+
+          bool sim = !id(co2_sensor).has_state();
+          float co2, temp, hum;
+
+          if (sim) {
+            float t = millis() / 1000.0f;
+            co2  = 640.0f + 180.0f * sinf(t / 24.0f) + 25.0f * sinf(t / 3.1f);
+            temp = 24.5f + 0.6f * sinf(t / 40.0f);
+            hum  = 48.0f + 3.0f * sinf(t / 55.0f);
+          } else {
+            co2  = id(co2_sensor).state;
+            temp = id(temp_sensor).state;
+            hum  = id(hum_sensor).state;
+          }
+
+          // 缓存最新值，供界面和米家 BLE 使用
+          id(g_co2)  = co2;
+          id(g_temp) = temp;
+          id(g_hum)  = hum;
+          // 同步给米家 BLE（温湿度计 3 Pro 模拟，广播每 1.5s 轮换读这组值）
+          id(miot_t3pro_comp)->set_readings(temp, hum, co2);
+
+          // ---- 趋势历史：从 NVS 恢复 ----
+          // 空槽记成 NaN，表示"这段时间没有数据"，不能拿当前值冒充
+          static bool hist_loaded = false;
+          static bool gap_fixed = false;
+          if (!hist_loaded) {
+            hist_loaded = true;
+            for (int i = 0; i < 16; i++) hist[i] = NAN;
+            const std::string &s = id(g_hist_str);
+            int idx = 0;
+            size_t pos = 0;
+            while (pos < s.size() && idx < 16) {
+              size_t comma = s.find(',', pos);
+              if (comma == std::string::npos) comma = s.size();
+              hist[idx++] = strtof(s.substr(pos, comma - pos).c_str(), nullptr);
+              pos = comma + 1;
+            }
+          }
+
+          // ---- 关机期间空掉的格子：等时间同步后补一次 ----
+          if (!gap_fixed) {
+            auto t = id(sntp_time).now();
+            if (t.is_valid()) {
+              gap_fixed = true;
+              uint32_t now_e = (uint32_t)t.timestamp;
+              if (id(g_hist_epoch) > 0 && now_e > id(g_hist_epoch)) {
+                uint32_t gap = (now_e - id(g_hist_epoch)) / 1800;
+                if (gap >= 16) {
+                  for (int i = 0; i < 16; i++) hist[i] = NAN;
+                  if (!sim) hist[15] = co2;
+                } else if (gap > 0) {
+                  for (int i = 0; i + gap < 16; i++) hist[i] = hist[i + gap];
+                  for (int i = 16 - gap; i < 16; i++) hist[i] = NAN;
+                }
+              }
+            }
+          }
+
+          // 全新设备没有历史：等第一条真实读数到达再补最新一格。
+          // 不能放在上面的恢复块里——开机第一个 tick 传感器还没数据（sim），
+          // 补格会被跳过且再也不会重试，趋势图会空半小时。
+          static bool hist_seeded = false;
+          if (!hist_seeded && !sim) {
+            hist_seeded = true;
+            bool any = false;
+            for (int i = 0; i < 16; i++)
+              if (!std::isnan(hist[i])) any = true;
+            if (!any) {
+              hist[15] = co2;
+              id(g_ui_force) = true;
+            }
+          }
+
+          // ---- 趋势历史 ----
+          // 必须放在熄屏早退之前：历史柱是按时间片推进的，睡一晚不推进图表就断了
+          lv_obj_t *bars[16] = {
+            id(bar0),  id(bar1),  id(bar2),  id(bar3),
+            id(bar4),  id(bar5),  id(bar6),  id(bar7),
+            id(bar8),  id(bar9),  id(bar10), id(bar11),
+            id(bar12), id(bar13), id(bar14), id(bar15)
+          };
+
+          // 时间片：按开机毫秒数每 30 分钟进一格（不再依赖"每秒调一次"的计数器，
+          // 本脚本亮屏时 1 秒一次、熄屏时 10 分钟一次）
+          uint32_t slot = millis() / 1800000UL;
+          if (!bars_ready) {
+            // 首格在上面恢复/播种时已经放好，这里只标记已初始化
+            bars_ready = true;
+            last_slot = slot;
+          } else if (!sim && slot != last_slot) {
+            // 只有真实数据才推进历史：模拟值是演示用的，写进 NVS 会把趋势弄脏
+            uint32_t d = slot - last_slot;
+            last_slot = slot;
+            if (d >= 16) {
+              for (int i = 0; i < 16; i++) hist[i] = NAN;
+            } else {
+              for (int i = 0; i + d < 16; i++) hist[i] = hist[i + d];
+              for (int i = 16 - d; i < 16; i++) hist[i] = NAN;
+            }
+            hist[15] = co2;
+
+            // 落盘：16 个值拼成逗号分隔字符串，交给 globals 写 NVS
+            std::string sv;
+            for (int i = 0; i < 16; i++) {
+              if (i) sv += ',';
+              if (std::isnan(hist[i])) {
+                sv += "nan";
+              } else {
+                char b[12];
+                snprintf(b, sizeof(b), "%.0f", hist[i]);
+                sv += b;
+              }
+            }
+            id(g_hist_str) = sv;
+            auto nt = id(sntp_time).now();
+            if (nt.is_valid()) id(g_hist_epoch) = (uint32_t)nt.timestamp;
+
+            // 历史整体左移了，柱状图必须重画一次；否则 CO2 数值没变时
+            // 会被下面的"值没变就跳过"判断挡住，柱子停在旧形状
+            id(g_ui_force) = true;
+          }
+
+          // ---- 电量采样 + 低电保护 ----
+          // 必须放在熄屏早退之前：界面熄屏时不用刷新，但过放保护得一直跑
+          static int last_bat = -1, last_bat_mv = -1;
+          int bat = -1, bat_mv = -1;
+          if (id(bat_v).has_state()) {
+            float v = id(bat_v).state;
+            // 电压→电量：小锂电典型放电曲线查表、段内线性插值。
+            // 3.9V 以下曲线很陡，原来的线性折算会明显高估剩余电量
+            // （3.7V 线性说 44%，实际只剩一成多）。
+            static const float ocv[] = {3.30f, 3.45f, 3.55f, 3.65f, 3.70f, 3.75f,
+                                        3.80f, 3.90f, 4.00f, 4.10f, 4.20f};
+            static const float pct[] = {0.0f, 2.0f, 5.0f, 10.0f, 17.0f, 27.0f,
+                                        38.0f, 58.0f, 74.0f, 88.0f, 100.0f};
+            float p;
+            if (v <= ocv[0]) {
+              p = 0.0f;
+            } else if (v >= ocv[10]) {
+              p = 100.0f;
+            } else {
+              int i = 0;
+              while (i < 9 && v > ocv[i + 1]) i++;
+              p = pct[i] + (pct[i + 1] - pct[i]) * (v - ocv[i]) / (ocv[i + 1] - ocv[i]);
+            }
+            bat = (int)(p + 0.5f);
+            bat_mv = (int)(v * 100.0f + 0.5f);
+          }
+          if (bat_mv >= 0) {
+            if (!id(g_lowbat) && bat_mv < 315) {
+              id(g_lowbat) = true;
+              ESP_LOGW("bat", "低电 %d mV，熄屏", bat_mv * 10);
+              id(backlight).turn_off().perform();
+            } else if (id(g_lowbat) && bat_mv > 335) {
+              id(g_lowbat) = false;
+              ESP_LOGI("bat", "电量恢复 %d mV", bat_mv * 10);
+            }
+          }
+
+          // ---- 耗电日志：每 30 分钟一条，写进 NVS，重启时整段打印 ----
+          // 时间轴用开机分钟数：没有 RTC，重启后归零正好标出新的运行段
+          static uint32_t bat_log_slot = 0xFFFFFFFF;
+          if (bat_mv >= 0 && slot != bat_log_slot) {
+            bat_log_slot = slot;
+            char e[16];
+            // 单位是 0.01V（4.12V -> 412），比毫伏少一个字符
+            snprintf(e, sizeof(e), "%u:%d;", (unsigned) (millis() / 60000), bat_mv);
+            std::string s = id(g_bat_log) + e;
+            if (s.size() > 250) {
+              // 单条 global 上限 254 字节（schema 写死）：A 段写满后整段挪到 B，
+              // A 从空重新攒。开机打印 B+A，覆盖约 23 小时（2×~23 条）
+              id(g_bat_log_b) = id(g_bat_log);
+              s = e;
+            }
+            id(g_bat_log) = s;
+          }
+
+          // 熄屏期间到此为止：只维护数据缓存和趋势历史，一个 LVGL 调用都不做。
+          // 否则每秒都会 invalidate 一次，LVGL 白白重绘 + 往 PSRAM 搬 614KB。
+          if (id(g_asleep)) return;
+
+          // 数据超时：传感器 600 秒一个样本，超过 720 秒（漏一个周期）才算断
+          bool stale = !sim && id(g_last_ok_ms) != 0 &&
+                       (millis() - id(g_last_ok_ms)) > 720000UL;
+
+          lv_color_t c, bg, bd;
+          const char *level;
+          level_of(co2, &c, &bg, &bd, &level);
+
+          lv_color_t gray = lv_color_hex(0x78848A);
+
+          // ---- 顶栏时钟 / 趋势轴起点（每分钟更新一次）----
+          // 时钟放在"脏值判断"之前，因为它自己按分钟去重，和传感器数值无关
+          static uint32_t last_min = 0xFFFFFFFF;
+          auto now = id(sntp_time).now();
+          uint32_t cur_min = now.is_valid()
+                                 ? (uint32_t)now.hour * 60 + now.minute
+                                 : 0xFFFFFFFF;
+          if (cur_min != last_min) {
+            char tb[8];
+            if (now.is_valid()) {
+              snprintf(tb, sizeof(tb), "%02d:%02d", now.hour, now.minute);
+              lv_label_set_text(id(clock_label), tb);
+              lv_label_set_text(id(clock_label2), tb);
+              uint32_t sm = (cur_min + 1440 - 480) % 1440;
+              snprintf(tb, sizeof(tb), "%02d:%02d", (int)(sm / 60), (int)(sm % 60));
+              lv_label_set_text(id(axis_start), tb);
+            } else {
+              lv_label_set_text(id(clock_label), "--:--");
+              lv_label_set_text(id(clock_label2), "--:--");
+              lv_label_set_text(id(axis_start), "--:--");
+            }
+            last_min = cur_min;
+          }
+
+          // ---- 电量标签：只在变化时动界面 ----
+          // 换算和低电保护在上面（熄屏早退之前）已经算完，这里只负责画
+          if (bat != last_bat || bat_mv != last_bat_mv) {
+            last_bat = bat;
+            last_bat_mv = bat_mv;
+            char bb[20];
+            if (bat < 0) snprintf(bb, sizeof(bb), "--");
+            else snprintf(bb, sizeof(bb), "%d%% %.2fV", bat, bat_mv / 100.0f);
+            lv_label_set_text(id(bat_label), bb);
+            uint32_t bc = bat < 0     ? 0x78848A   // 没读数
+                        : bat <= 10   ? 0xE5534B   // 红
+                        : bat <= 20   ? 0xE5B957   // 黄
+                                      : 0x9AA9B1;
+            lv_obj_set_style_text_color(id(bat_label), lv_color_hex(bc), 0);
+          }
+
+          // ---- 只在数值真的变了才动界面 ----
+          // LVGL 的 set_style_* / set_width / set_height 每次调用都会 invalidate，
+          // 即使值没变也会重绘。1 秒一次无条件刷新 = 每秒白搬一次几百 KB 的 PSRAM。
+          static int  last_co2i = -1, last_tempi = -1, last_humi = -1;
+          static bool last_stale = false, last_sim = false;
+          int co2i = (int)(co2 + 0.5f);
+          int tempi = (int)(temp * 10.0f);
+          int humi = (int)(hum + 0.5f);
+          if (!id(g_ui_force) &&
+              co2i == last_co2i && tempi == last_tempi && humi == last_humi &&
+              stale == last_stale && sim == last_sim) {
+            return;
+          }
+          id(g_ui_force) = false;
+          last_co2i = co2i; last_tempi = tempi; last_humi = humi;
+          last_stale = stale; last_sim = sim;
+
+          // ---- 仪表页 ----
+          char buf[24];
+          snprintf(buf, sizeof(buf), "%.0f", co2);
+          lv_label_set_text(id(co2_label), buf);
+          lv_arc_set_value(id(co2_arc), (int16_t)co2);
+          lv_obj_set_style_arc_color(id(co2_arc), stale ? gray : c, LV_PART_INDICATOR);
+          lv_obj_set_style_text_color(id(co2_label),
+                                      lv_color_hex(stale ? 0x9AA5AA : 0xF5F8F9), 0);
+
+          if (stale) {
+            lv_label_set_text(id(status_label), "数据超时");
+            lv_obj_set_style_text_color(id(status_label), lv_color_hex(0xE5C36C), 0);
+            lv_obj_set_style_bg_color(id(status_pill), lv_color_hex(0x3D3422), 0);
+            lv_obj_set_style_border_color(id(status_pill), lv_color_hex(0x67542B), 0);
+            lv_obj_set_width(id(status_pill), 140);
+          } else {
+            lv_label_set_text(id(status_label), level);
+            lv_obj_set_style_text_color(id(status_label), c, 0);
+            lv_obj_set_style_bg_color(id(status_pill), bg, 0);
+            lv_obj_set_style_border_color(id(status_pill), bd, 0);
+            // 徽标宽度按"字符数"算，不能按字节数——UTF-8 一个汉字占 3 字节，
+            // strlen 会把"清新"算成 6，徽标被撑到 102px 盖住圆环。
+            int n = 0;
+            for (const char *p = level; *p != '\0'; ++p) {
+              if ((*p & 0xC0) != 0x80) n++;
+            }
+            int w = n * 28 + 24;
+            if (w < 84) w = 84;
+            lv_obj_set_width(id(status_pill), w);
+          }
+
+          snprintf(buf, sizeof(buf), "%.1f°C", temp);
+          lv_label_set_text(id(temp_label), buf);
+          snprintf(buf, sizeof(buf), "%.0f%%", hum);
+          lv_label_set_text(id(hum_label), buf);
+
+          lv_obj_set_hidden(id(sim_badge), !sim);
+
+          // ---- 趋势页 ----
+          for (int i = 0; i < 16; i++) {
+            if (std::isnan(hist[i])) {
+              // 没有数据的时段：柱子直接隐藏，不能画成 0 或当前值
+              lv_obj_set_height(bars[i], 6);
+              lv_obj_set_style_bg_opa(bars[i], LV_OPA_TRANSP, 0);
+              continue;
+            }
+            int h = (int)((hist[i] - 400.0f) * 220.0f / 1400.0f);
+            if (h < 6)   h = 6;
+            if (h > 220) h = 220;
+            lv_obj_set_height(bars[i], h);
+            lv_color_t bc, bbg, bbd;
+            const char *bn;
+            level_of(hist[i], &bc, &bbg, &bbd, &bn);
+            lv_obj_set_style_bg_color(bars[i], stale ? gray : bc, 0);
+            lv_obj_set_style_bg_opa(bars[i], stale ? LV_OPA_30 : LV_OPA_COVER, 0);
+          }
+
+          // ---- 最高 / 平均 / 最低（只统计有数据的格子，少于 2 格不显示）----
+          {
+            float hmax = NAN, hmin = NAN, hsum = 0;
+            int n = 0;
+            for (int i = 0; i < 16; i++) {
+              if (std::isnan(hist[i])) continue;
+              if (n == 0) { hmax = hist[i]; hmin = hist[i]; }
+              if (hist[i] > hmax) hmax = hist[i];
+              if (hist[i] < hmin) hmin = hist[i];
+              hsum += hist[i];
+              n++;
+            }
+            if (n < 2) {
+              lv_label_set_text(id(stat_max), "--");
+              lv_label_set_text(id(stat_avg), "--");
+              lv_label_set_text(id(stat_min), "--");
+            } else {
+              snprintf(buf, sizeof(buf), "%.0f", hmax);
+              lv_label_set_text(id(stat_max), buf);
+              snprintf(buf, sizeof(buf), "%.0f", hsum / (float)n);
+              lv_label_set_text(id(stat_avg), buf);
+              snprintf(buf, sizeof(buf), "%.0f", hmin);
+              lv_label_set_text(id(stat_min), buf);
+            }
+          }
+
+          snprintf(buf, sizeof(buf), "%.0f", co2);
+          lv_label_set_text(id(trend_value), buf);
+          lv_obj_set_style_text_color(id(trend_value),
+                                      lv_color_hex(stale ? 0x9AA5AA : 0xF0F4F6), 0);
+
+          // ---- 右侧胶囊：超时 > 当前分级 ----
+          if (stale) {
+            lv_label_set_text(id(trend_state_label), "超时");
+            lv_obj_set_width(id(trend_state), 84);
+            lv_obj_set_style_text_color(id(trend_state_label), lv_color_hex(0xE5B957), 0);
+            lv_obj_set_style_bg_color(id(trend_state), lv_color_hex(0x3D3422), 0);
+            lv_obj_set_style_border_color(id(trend_state), lv_color_hex(0x67542B), 0);
+          } else {
+            lv_label_set_text(id(trend_state_label), level);
+            lv_obj_set_width(id(trend_state), 80);
+            lv_obj_set_style_text_color(id(trend_state_label), c, 0);
+            lv_obj_set_style_bg_color(id(trend_state), bg, 0);
+            lv_obj_set_style_border_color(id(trend_state), bd, 0);
+          }
 
   # 把持久化的设置同步到界面控件（开机 + 每次修改后调用）
   - id: sync_settings_ui
@@ -787,6 +1208,10 @@ sensor:
     humidity:
       name: "Humidity"
       id: hum_sensor
+      # SCD4x 读完一轮按 CO2 → 温度 → 湿度 依次发布，挂在最后一项上表示
+      # 整组读数齐了：触发刷新脚本（熄屏时它只靠这个事件跑）
+      on_value:
+        - script.execute: tick
     # 关闭自动基线校准：长期密闭环境下 ASC 会把偏高的读数当基线，越校越漂。
     # 需要校准时走界面里的「手动基线校准」。
     automatic_self_calibration: false
@@ -813,10 +1238,11 @@ sensor:
     id: bat_v
     name: "Battery Voltage"
     attenuation: 12db
-    update_interval: 60s
+    # 每 10 分钟采一次（与 SCD41 测量周期一致）
+    update_interval: 600s
     filters:
       - multiply: 3.0216       # 1/3 分压 × 官方 0.992857 校准
-    # 每 5 分钟一行，用来看分压系数对不对（万用表量电池端电压对一下）
+    # 每次采样一行，用来看分压系数对不对（万用表量电池端电压对一下）
     on_value:
       - logger.log:
           level: INFO
@@ -881,6 +1307,8 @@ lvgl:
   touchscreens:
     - touch
   color_depth: 16
+  # 没有配 on_idle 回调：LVGL 的 PollingComponent 轮询（默认 1s）只是空转叫醒主循环
+  update_interval: never
   # 12.5% ≈ 77KB，分配在内部 RAM（渲染快）。25%（154KB）内部放不下会挤掉 BLE 控制器的
   # 内存；放 PSRAM 渲染又会卡（实测：页面切换明显变慢）；50% 更卡。
   buffer_size: 12.5%
@@ -1802,220 +2230,32 @@ lvgl:
 # ---------------- 数据刷新 ----------------
 
 interval:
-  # 黑匣子心跳：把运行秒数写进 NVS（值变化时 globals 自动落盘）。
-  # 5 分钟一次，重启后 g_uptime_mark 的值就是上次跑到的大致时刻。
-  - interval: 5min
+  # 每 10 分钟（与 SCD41 测量周期一致）做一次与读数无关的维护：
+  # 黑匣子心跳、SCD41 掉线诊断（传感器停更时它仍要跑）、临时耗电统计
+  - interval: 10min
     then:
+      # 黑匣子心跳：把运行秒数写进 NVS（global 粒度 10 分钟），
+      # 重启后 g_uptime_mark 的值就是上次跑到的大致时刻（精度 ±10 分钟）
       - lambda: |-
           id(g_uptime_mark) = (uint32_t) (millis() / 1000);
           ESP_LOGI("blackbox", "heartbeat uptime=%us hist=%s", (unsigned) id(g_uptime_mark), id(g_boot_log).c_str());
-  - interval: 1s
-    then:
+      # ---- SCD41 掉线诊断（只记录，不干预）----
+      # 超时开始/恢复各记一条；掉线期间每次维护发一次只读查询
+      # GET_DATA_READY(0xE4B8)，记录 I2C 错误码和传感器返回的状态：
+      #   NACK          = 传感器不在总线上
+      #   ACK + 无数据  = 传感器在，但启动测量一直没成功
+      #   ACK + 有数据  = 传感器有数，是组件的读取路径失败
+      # 记录写入 NVS（g_stall_log），重启后开机打印，不依赖串口在场。
+      # 条目格式：S=读到过但超时开始 / N=开机至今从未读到（虚焊等）/
+      #           R=恢复 / P=探测时 W 写错码、R 读错码、X 状态字
       - lambda: |-
-          static uint32_t tick = 0;
-          static bool bars_ready = false;
-          static float hist[16] = {0};
-          tick++;
-
-          // ---- 四级分级（边界：<800 清新 / 800~1000 尚可 /
-          //      1000~2000 通风 / >2000 头蒙），圆环、徽标、柱子共用 ----
-          auto level_of = [](float v, lv_color_t *c, lv_color_t *bg,
-                             lv_color_t *bd, const char **name) {
-            if (v < 800.0f) {
-              *c = lv_color_hex(0x37C98A); *bg = lv_color_hex(0x18382E);
-              *bd = lv_color_hex(0x27513F); *name = "清新";
-            } else if (v <= 1000.0f) {
-              *c = lv_color_hex(0xA8C95C); *bg = lv_color_hex(0x303B20);
-              *bd = lv_color_hex(0x566632); *name = "尚可";
-            } else if (v <= 2000.0f) {
-              *c = lv_color_hex(0xEE9650); *bg = lv_color_hex(0x3D2C20);
-              *bd = lv_color_hex(0x65432B); *name = "通风";
-            } else {
-              *c = lv_color_hex(0xF06455); *bg = lv_color_hex(0x41262A);
-              *bd = lv_color_hex(0x713C40); *name = "头蒙";
-            }
-          };
-
-          bool sim = !id(co2_sensor).has_state();
-          float co2, temp, hum;
-
-          if (sim) {
-            float t = millis() / 1000.0f;
-            co2  = 640.0f + 180.0f * sinf(t / 24.0f) + 25.0f * sinf(t / 3.1f);
-            temp = 24.5f + 0.6f * sinf(t / 40.0f);
-            hum  = 48.0f + 3.0f * sinf(t / 55.0f);
-          } else {
-            co2  = id(co2_sensor).state;
-            temp = id(temp_sensor).state;
-            hum  = id(hum_sensor).state;
-          }
-
-          // 缓存最新值，供界面和米家 BLE 使用
-          id(g_co2)  = co2;
-          id(g_temp) = temp;
-          id(g_hum)  = hum;
-          // 同步给米家 BLE（温湿度计 3 Pro 模拟，广播每 1.5s 轮换读这组值）
-          id(miot_t3pro_comp)->set_readings(temp, hum, co2);
-
-          // ---- 趋势历史：从 NVS 恢复 ----
-          // 空槽记成 NaN，表示"这段时间没有数据"，不能拿当前值冒充
-          static bool hist_loaded = false;
-          static bool gap_fixed = false;
-          if (!hist_loaded) {
-            hist_loaded = true;
-            for (int i = 0; i < 16; i++) hist[i] = NAN;
-            const std::string &s = id(g_hist_str);
-            int idx = 0;
-            size_t pos = 0;
-            while (pos < s.size() && idx < 16) {
-              size_t comma = s.find(',', pos);
-              if (comma == std::string::npos) comma = s.size();
-              hist[idx++] = strtof(s.substr(pos, comma - pos).c_str(), nullptr);
-              pos = comma + 1;
-            }
-          }
-
-          // ---- 关机期间空掉的格子：等时间同步后补一次 ----
-          if (!gap_fixed) {
-            auto t = id(sntp_time).now();
-            if (t.is_valid()) {
-              gap_fixed = true;
-              uint32_t now_e = (uint32_t)t.timestamp;
-              if (id(g_hist_epoch) > 0 && now_e > id(g_hist_epoch)) {
-                uint32_t gap = (now_e - id(g_hist_epoch)) / 1800;
-                if (gap >= 16) {
-                  for (int i = 0; i < 16; i++) hist[i] = NAN;
-                  if (!sim) hist[15] = co2;
-                } else if (gap > 0) {
-                  for (int i = 0; i + gap < 16; i++) hist[i] = hist[i + gap];
-                  for (int i = 16 - gap; i < 16; i++) hist[i] = NAN;
-                }
-              }
-            }
-          }
-
-          // 全新设备没有历史：等第一条真实读数到达再补最新一格。
-          // 不能放在上面的恢复块里——开机第一个 tick 传感器还没数据（sim），
-          // 补格会被跳过且再也不会重试，趋势图会空半小时。
-          static bool hist_seeded = false;
-          if (!hist_seeded && !sim) {
-            hist_seeded = true;
-            bool any = false;
-            for (int i = 0; i < 16; i++)
-              if (!std::isnan(hist[i])) any = true;
-            if (!any) {
-              hist[15] = co2;
-              id(g_ui_force) = true;
-            }
-          }
-
-          // ---- 趋势历史 ----
-          // 必须放在熄屏早退之前：历史柱是按时间片推进的，睡一晚不推进图表就断了
-          lv_obj_t *bars[16] = {
-            id(bar0),  id(bar1),  id(bar2),  id(bar3),
-            id(bar4),  id(bar5),  id(bar6),  id(bar7),
-            id(bar8),  id(bar9),  id(bar10), id(bar11),
-            id(bar12), id(bar13), id(bar14), id(bar15)
-          };
-
-          if (!bars_ready) {
-            // 首格在上面恢复/播种时已经放好，这里只标记已初始化
-            bars_ready = true;
-          } else {
-            // 只有真实数据才推进历史：模拟值是演示用的，写进 NVS 会把趋势弄脏
-            if (!sim && tick % 1800 == 0) {
-              for (int i = 0; i < 15; i++) hist[i] = hist[i + 1];
-              hist[15] = co2;
-
-              // 落盘：16 个值拼成逗号分隔字符串，交给 globals 写 NVS
-              std::string sv;
-              for (int i = 0; i < 16; i++) {
-                if (i) sv += ',';
-                if (std::isnan(hist[i])) {
-                  sv += "nan";
-                } else {
-                  char b[12];
-                  snprintf(b, sizeof(b), "%.0f", hist[i]);
-                  sv += b;
-                }
-              }
-              id(g_hist_str) = sv;
-              auto nt = id(sntp_time).now();
-              if (nt.is_valid()) id(g_hist_epoch) = (uint32_t)nt.timestamp;
-
-              // 历史整体左移了，柱状图必须重画一次；否则 CO2 数值没变时
-              // 会被下面的"值没变就跳过"判断挡住，柱子停在旧形状
-              id(g_ui_force) = true;
-            }
-          }
-
-          // ---- 电量采样 + 低电保护 ----
-          // 必须放在熄屏早退之前：界面熄屏时不用刷新，但过放保护得一直跑
-          static int last_bat = -1, last_bat_mv = -1;
-          int bat = -1, bat_mv = -1;
-          if (id(bat_v).has_state()) {
-            float v = id(bat_v).state;
-            // 电压→电量：小锂电典型放电曲线查表、段内线性插值。
-            // 3.9V 以下曲线很陡，原来的线性折算会明显高估剩余电量
-            // （3.7V 线性说 44%，实际只剩一成多）。
-            static const float ocv[] = {3.30f, 3.45f, 3.55f, 3.65f, 3.70f, 3.75f,
-                                        3.80f, 3.90f, 4.00f, 4.10f, 4.20f};
-            static const float pct[] = {0.0f, 2.0f, 5.0f, 10.0f, 17.0f, 27.0f,
-                                        38.0f, 58.0f, 74.0f, 88.0f, 100.0f};
-            float p;
-            if (v <= ocv[0]) {
-              p = 0.0f;
-            } else if (v >= ocv[10]) {
-              p = 100.0f;
-            } else {
-              int i = 0;
-              while (i < 9 && v > ocv[i + 1]) i++;
-              p = pct[i] + (pct[i + 1] - pct[i]) * (v - ocv[i]) / (ocv[i + 1] - ocv[i]);
-            }
-            bat = (int)(p + 0.5f);
-            bat_mv = (int)(v * 100.0f + 0.5f);
-          }
-          if (bat_mv >= 0) {
-            if (!id(g_lowbat) && bat_mv < 315) {
-              id(g_lowbat) = true;
-              ESP_LOGW("bat", "低电 %d mV，熄屏", bat_mv * 10);
-              id(backlight).turn_off().perform();
-            } else if (id(g_lowbat) && bat_mv > 335) {
-              id(g_lowbat) = false;
-              ESP_LOGI("bat", "电量恢复 %d mV", bat_mv * 10);
-            }
-          }
-
-          // ---- 耗电日志：每 15 分钟一条，写进 NVS，重启时整段打印 ----
-          // 只用 tick（开机秒数）做时间轴：没有 RTC，重启后归零正好标出新的运行段
-          if (bat_mv >= 0 && tick % 900 == 0) {
-            char e[16];
-            // 单位是 0.01V（4.12V -> 412），比毫伏少一个字符
-            snprintf(e, sizeof(e), "%u:%d;", (unsigned) (tick / 60), bat_mv);
-            std::string s = id(g_bat_log) + e;
-            if (s.size() > 250) {
-              // 单条 global 上限 254 字节（schema 写死）：A 段写满后整段挪到 B，
-              // A 从空重新攒。开机打印 B+A，覆盖约 15.5 小时（2×~31 条）
-              id(g_bat_log_b) = id(g_bat_log);
-              s = e;
-            }
-            id(g_bat_log) = s;
-          }
-
-          // ---- SCD41 掉线诊断（只记录，不干预）----
-          // 超时开始/恢复各记一条；掉线期间每 5 分钟发一次只读查询
-          // GET_DATA_READY(0xE4B8)，记录 I2C 错误码和传感器返回的状态：
-          //   NACK          = 传感器不在总线上
-          //   ACK + 无数据  = 传感器在，但启动测量一直没成功
-          //   ACK + 有数据  = 传感器有数，是组件的读取路径失败
-          // 记录写入 NVS（g_stall_log），重启后开机打印，不依赖串口在场。
-          // 条目格式：S=读到过但超时开始 / N=开机至今从未读到（虚焊等）/
-          //           R=恢复 / P=探测时 W 写错码、R 读错码、X 状态字
-          static uint32_t last_probe_ms = 0;
+          int bat_mv = -1;
+          if (id(bat_v).has_state()) bat_mv = (int) (id(bat_v).state * 100.0f + 0.5f);
           static bool silent_logged = false;
           static int last_werr = -1, last_rerr = -1, last_raw = -1;
-          // 盲区修复：从未读到过（g_last_ok_ms==0）也纳入诊断，以开机 12 分钟为界。
-          // 不能再看 sim——虚焊时 sim 一直为真，旧条件会把诊断整体屏蔽。
+          // 盲区修复：从未读到过（g_last_ok_ms==0）也纳入诊断，以开机 12 分钟为界
+          // （维护 10 分钟一次，最迟第二个 10 分钟点记下）。不能再看 sim——
+          // 虚焊时 sim 一直为真，旧条件会把诊断整体屏蔽。
           bool sensor_seen = id(g_last_ok_ms) != 0;
           bool sensor_silent = sensor_seen ? (millis() - id(g_last_ok_ms) > 720000UL)
                                            : (millis() > 720000UL);
@@ -2046,9 +2286,7 @@ interval:
             snprintf(ent, sizeof(ent), "R%u;", (unsigned) age_s);
             stall_append(ent);
           }
-          if (sensor_silent &&
-              (last_probe_ms == 0 || millis() - last_probe_ms >= 300000UL)) {
-            last_probe_ms = millis();
+          if (sensor_silent) {
             auto sens_crc8 = [](const uint8_t *d, size_t n) {
               uint8_t c = 0xFF;
               for (size_t i = 0; i < n; i++) {
@@ -2079,186 +2317,9 @@ interval:
             if (changed) stall_append(ent);
           }
           if (!sensor_silent) {
-            last_probe_ms = 0;
             last_werr = last_rerr = last_raw = -1;
           }
-
-          // 熄屏期间到此为止：只维护数据缓存和趋势历史，一个 LVGL 调用都不做。
-          // 否则每秒都会 invalidate 一次，LVGL 白白重绘 + 往 PSRAM 搬 614KB。
-          if (id(g_asleep)) return;
-
-          // 数据超时：传感器 600 秒一个样本，超过 720 秒（漏一个周期）才算断
-          bool stale = !sim && id(g_last_ok_ms) != 0 &&
-                       (millis() - id(g_last_ok_ms)) > 720000UL;
-
-          lv_color_t c, bg, bd;
-          const char *level;
-          level_of(co2, &c, &bg, &bd, &level);
-
-          lv_color_t gray = lv_color_hex(0x78848A);
-
-          // ---- 顶栏时钟 / 趋势轴起点（每分钟更新一次）----
-          // 时钟放在"脏值判断"之前，因为它自己按分钟去重，和传感器数值无关
-          static uint32_t last_min = 0xFFFFFFFF;
-          auto now = id(sntp_time).now();
-          uint32_t cur_min = now.is_valid()
-                                 ? (uint32_t)now.hour * 60 + now.minute
-                                 : 0xFFFFFFFF;
-          if (cur_min != last_min) {
-            char tb[8];
-            if (now.is_valid()) {
-              snprintf(tb, sizeof(tb), "%02d:%02d", now.hour, now.minute);
-              lv_label_set_text(id(clock_label), tb);
-              lv_label_set_text(id(clock_label2), tb);
-              uint32_t sm = (cur_min + 1440 - 480) % 1440;
-              snprintf(tb, sizeof(tb), "%02d:%02d", (int)(sm / 60), (int)(sm % 60));
-              lv_label_set_text(id(axis_start), tb);
-            } else {
-              lv_label_set_text(id(clock_label), "--:--");
-              lv_label_set_text(id(clock_label2), "--:--");
-              lv_label_set_text(id(axis_start), "--:--");
-            }
-            last_min = cur_min;
-          }
-
-          // ---- 电量标签：只在变化时动界面 ----
-          // 换算和低电保护在上面（熄屏早退之前）已经算完，这里只负责画
-          if (bat != last_bat || bat_mv != last_bat_mv) {
-            last_bat = bat;
-            last_bat_mv = bat_mv;
-            char bb[20];
-            if (bat < 0) snprintf(bb, sizeof(bb), "--");
-            else snprintf(bb, sizeof(bb), "%d%% %.2fV", bat, bat_mv / 100.0f);
-            lv_label_set_text(id(bat_label), bb);
-            uint32_t bc = bat < 0     ? 0x78848A   // 没读数
-                        : bat <= 10   ? 0xE5534B   // 红
-                        : bat <= 20   ? 0xE5B957   // 黄
-                                      : 0x9AA9B1;
-            lv_obj_set_style_text_color(id(bat_label), lv_color_hex(bc), 0);
-          }
-
-          // ---- 只在数值真的变了才动界面 ----
-          // LVGL 的 set_style_* / set_width / set_height 每次调用都会 invalidate，
-          // 即使值没变也会重绘。1 秒一次无条件刷新 = 每秒白搬一次几百 KB 的 PSRAM。
-          static int  last_co2i = -1, last_tempi = -1, last_humi = -1;
-          static bool last_stale = false, last_sim = false;
-          int co2i = (int)(co2 + 0.5f);
-          int tempi = (int)(temp * 10.0f);
-          int humi = (int)(hum + 0.5f);
-          if (!id(g_ui_force) &&
-              co2i == last_co2i && tempi == last_tempi && humi == last_humi &&
-              stale == last_stale && sim == last_sim) {
-            return;
-          }
-          id(g_ui_force) = false;
-          last_co2i = co2i; last_tempi = tempi; last_humi = humi;
-          last_stale = stale; last_sim = sim;
-
-          // ---- 仪表页 ----
-          char buf[24];
-          snprintf(buf, sizeof(buf), "%.0f", co2);
-          lv_label_set_text(id(co2_label), buf);
-          lv_arc_set_value(id(co2_arc), (int16_t)co2);
-          lv_obj_set_style_arc_color(id(co2_arc), stale ? gray : c, LV_PART_INDICATOR);
-          lv_obj_set_style_text_color(id(co2_label),
-                                      lv_color_hex(stale ? 0x9AA5AA : 0xF5F8F9), 0);
-
-          if (stale) {
-            lv_label_set_text(id(status_label), "数据超时");
-            lv_obj_set_style_text_color(id(status_label), lv_color_hex(0xE5C36C), 0);
-            lv_obj_set_style_bg_color(id(status_pill), lv_color_hex(0x3D3422), 0);
-            lv_obj_set_style_border_color(id(status_pill), lv_color_hex(0x67542B), 0);
-            lv_obj_set_width(id(status_pill), 140);
-          } else {
-            lv_label_set_text(id(status_label), level);
-            lv_obj_set_style_text_color(id(status_label), c, 0);
-            lv_obj_set_style_bg_color(id(status_pill), bg, 0);
-            lv_obj_set_style_border_color(id(status_pill), bd, 0);
-            // 徽标宽度按"字符数"算，不能按字节数——UTF-8 一个汉字占 3 字节，
-            // strlen 会把"清新"算成 6，徽标被撑到 102px 盖住圆环。
-            int n = 0;
-            for (const char *p = level; *p != '\0'; ++p) {
-              if ((*p & 0xC0) != 0x80) n++;
-            }
-            int w = n * 28 + 24;
-            if (w < 84) w = 84;
-            lv_obj_set_width(id(status_pill), w);
-          }
-
-          snprintf(buf, sizeof(buf), "%.1f°C", temp);
-          lv_label_set_text(id(temp_label), buf);
-          snprintf(buf, sizeof(buf), "%.0f%%", hum);
-          lv_label_set_text(id(hum_label), buf);
-
-          lv_obj_set_hidden(id(sim_badge), !sim);
-
-          // ---- 趋势页 ----
-          for (int i = 0; i < 16; i++) {
-            if (std::isnan(hist[i])) {
-              // 没有数据的时段：柱子直接隐藏，不能画成 0 或当前值
-              lv_obj_set_height(bars[i], 6);
-              lv_obj_set_style_bg_opa(bars[i], LV_OPA_TRANSP, 0);
-              continue;
-            }
-            int h = (int)((hist[i] - 400.0f) * 220.0f / 1400.0f);
-            if (h < 6)   h = 6;
-            if (h > 220) h = 220;
-            lv_obj_set_height(bars[i], h);
-            lv_color_t bc, bbg, bbd;
-            const char *bn;
-            level_of(hist[i], &bc, &bbg, &bbd, &bn);
-            lv_obj_set_style_bg_color(bars[i], stale ? gray : bc, 0);
-            lv_obj_set_style_bg_opa(bars[i], stale ? LV_OPA_30 : LV_OPA_COVER, 0);
-          }
-
-          // ---- 最高 / 平均 / 最低（只统计有数据的格子，少于 2 格不显示）----
-          {
-            float hmax = NAN, hmin = NAN, hsum = 0;
-            int n = 0;
-            for (int i = 0; i < 16; i++) {
-              if (std::isnan(hist[i])) continue;
-              if (n == 0) { hmax = hist[i]; hmin = hist[i]; }
-              if (hist[i] > hmax) hmax = hist[i];
-              if (hist[i] < hmin) hmin = hist[i];
-              hsum += hist[i];
-              n++;
-            }
-            if (n < 2) {
-              lv_label_set_text(id(stat_max), "--");
-              lv_label_set_text(id(stat_avg), "--");
-              lv_label_set_text(id(stat_min), "--");
-            } else {
-              snprintf(buf, sizeof(buf), "%.0f", hmax);
-              lv_label_set_text(id(stat_max), buf);
-              snprintf(buf, sizeof(buf), "%.0f", hsum / (float)n);
-              lv_label_set_text(id(stat_avg), buf);
-              snprintf(buf, sizeof(buf), "%.0f", hmin);
-              lv_label_set_text(id(stat_min), buf);
-            }
-          }
-
-          snprintf(buf, sizeof(buf), "%.0f", co2);
-          lv_label_set_text(id(trend_value), buf);
-          lv_obj_set_style_text_color(id(trend_value),
-                                      lv_color_hex(stale ? 0x9AA5AA : 0xF0F4F6), 0);
-
-          // ---- 右侧胶囊：超时 > 当前分级 ----
-          if (stale) {
-            lv_label_set_text(id(trend_state_label), "超时");
-            lv_obj_set_width(id(trend_state), 84);
-            lv_obj_set_style_text_color(id(trend_state_label), lv_color_hex(0xE5B957), 0);
-            lv_obj_set_style_bg_color(id(trend_state), lv_color_hex(0x3D3422), 0);
-            lv_obj_set_style_border_color(id(trend_state), lv_color_hex(0x67542B), 0);
-          } else {
-            lv_label_set_text(id(trend_state_label), level);
-            lv_obj_set_width(id(trend_state), 80);
-            lv_obj_set_style_text_color(id(trend_state_label), c, 0);
-            lv_obj_set_style_bg_color(id(trend_state), bg, 0);
-            lv_obj_set_style_border_color(id(trend_state), bd, 0);
-          }
-
-  # 临时诊断：每 10 分钟把浅睡计数/占用中的电源锁/CPU 档位时间占比
-  # 记成一行日志（电池上没有串口，走日志流带回；定位完删除）
-  - interval: 10min
-    then:
+      # 临时诊断：每次维护把浅睡计数/占用中的电源锁/CPU 档位时间占比
+      # 记成一行日志（电池上没有串口，走日志流带回；定位完删除）
       - lambda: pm_diag_report();
+
