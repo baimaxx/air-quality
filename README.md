@@ -1,6 +1,7 @@
 # ESP32-S3 空气质量监测仪
 
 基于 [Waveshare ESP32-S3-Touch-LCD-2.8B](https://docs.waveshare.net/ESP32-S3-Touch-LCD-2.8B/) 的桌面空气监测仪，ESPHome 固件 + 参数化 3D 打印外壳。
+![成品](enclosure/preview/desktop_16_9_1920.webp)
 
 ![外壳](enclosure/preview/print_preview.png)
 
