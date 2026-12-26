@@ -16,64 +16,12 @@
 #   设置与校准走覆盖层 / 弹窗，不占主视图。
 #
 # 交互：触摸点亮背光，无动作 N 秒自动熄屏（N 可在设置里选）
-
 esphome:
   name: air-quality
   friendly_name: Air Quality Monitor
   on_boot:
-      # 注意：这里必须是 -100，不能提到 800。
-      # globals 组件的 setup 优先级是 29，从 NVS 读回旧值就发生在 setup 里。
-      # 如果在它之前（priority 800）改 g_boot_log / g_uptime_mark，
-      # 随后 globals 的 setup 会把改过的值当成"已保存值"记进 last_checked_value_，
-      # 于是 update() 永远判定"没变化"，一条都不会落盘。
     - priority: -100
       then:
-        # ---- 黑匣子：把本次复位原因追加进历史 ----
-        # 条目格式 "复位原因/上次运行秒数"，逗号分隔，最多保留 20 条。
-        # 上次运行秒数来自 g_uptime_mark 的心跳（随读数更新，NVS 每 30 分钟落盘），
-        # 精度约 ±30 分钟；条目里是 0 说明上次运行不足约 30 分钟就复位了。
-        - lambda: |-
-            const int reason = (int) esp_reset_reason();
-            const uint32_t last_up = id(g_uptime_mark);
-            std::string h = id(g_boot_log);
-            char ent[24];
-            snprintf(ent, sizeof(ent), "%d/%u", reason, (unsigned) last_up);
-            if (!h.empty()) h += ",";
-            h += ent;
-            // 只保留最近 20 条，超出从头部截掉
-            int n = 1;
-            for (char c : h) if (c == ',') n++;
-            while (n > 20) {
-              size_t p = h.find(',');
-              if (p == std::string::npos) break;
-              h.erase(0, p + 1);
-              n--;
-            }
-            id(g_boot_log) = h;
-            id(g_uptime_mark) = 0;
-            ESP_LOGI("blackbox", "reset_reason=%d last_uptime=%us hist=%s", reason, (unsigned) last_up, h.c_str());
-        # 本次复位原因：1 上电 / 3 软件重启 / 4 崩溃 / 6 任务看门狗 / 9 供电掉压
-        - lambda: |-
-            const char *r = "UNKNOWN";
-            switch (esp_reset_reason()) {
-              case ESP_RST_POWERON:    r = "POWERON"; break;
-              case ESP_RST_EXT:        r = "EXT_PIN"; break;
-              case ESP_RST_SW:         r = "SW_RESTART"; break;
-              case ESP_RST_PANIC:      r = "PANIC"; break;
-              case ESP_RST_INT_WDT:    r = "INT_WDT"; break;
-              case ESP_RST_TASK_WDT:   r = "TASK_WDT"; break;
-              case ESP_RST_WDT:        r = "RTC_WDT"; break;
-              case ESP_RST_DEEPSLEEP:  r = "DEEPSLEEP"; break;
-              case ESP_RST_BROWNOUT:   r = "BROWNOUT"; break;
-              case ESP_RST_SDIO:       r = "SDIO"; break;
-              case ESP_RST_USB:        r = "USB"; break;
-              case ESP_RST_JTAG:       r = "JTAG"; break;
-              case ESP_RST_EFUSE:      r = "EFUSE"; break;
-              case ESP_RST_PWR_GLITCH: r = "PWR_GLITCH"; break;
-              case ESP_RST_CPU_LOCKUP: r = "CPU_LOCKUP"; break;
-              default: break;
-            }
-            ESP_LOGI("boot", "reset_reason=%d (%s)", (int)esp_reset_reason(), r);
         # 蜂鸣器使能拉低
         - output.turn_off: buzzer_en
         # 去掉拖动的起始死区（默认 10px），手指一动页面就跟上
@@ -81,7 +29,7 @@ esphome:
             for (lv_indev_t *i = lv_indev_get_next(nullptr); i != nullptr; i = lv_indev_get_next(i)) {
               lv_indev_set_scroll_limit(i, 3);
             }
-        # 把持久化的亮度 / 息屏时长 / 阈值同步到界面
+        # 把持久化的亮度 / 息屏时长同步到界面
         - script.execute: sync_settings_ui
         # 开机点亮，交给熄屏脚本统一管计时
         - script.execute: screen_wake
@@ -90,28 +38,6 @@ esphome:
         # （8 秒等待：setup() 结束时已经自动发起过一次测量，约 2~7 秒，
         #  提前触发会撞上正在进行的测量被 NACK）
         - delay: 8s
-        # 上次记录下来的耗电曲线。放在 8 秒后：太靠前会跟开机横幅一起滚过去，
-        # 人（和串口监视器）都还没接上就没了。空的时候也打一行，好确认记录器是活的。
-        - lambda: |-
-            ESP_LOGI("batlog", "耗电曲线 %u+%u 字节（分钟:0.01V）: %s%s",
-                     (unsigned) id(g_bat_log_b).size(), (unsigned) id(g_bat_log).size(),
-                     id(g_bat_log_b).c_str(), id(g_bat_log).c_str());
-        - lambda: |-
-            ESP_LOGI("screenlog", "screen log %u bytes: %s",
-                     (unsigned) id(g_screen_log).size(), id(g_screen_log).c_str());
-        # GT911 配置诊断（只读）：0x8055 低 4 位 = 无触摸多久后自动进 Green
-        # 低功耗模式（0~15 秒），0x804D/0x804E = 模块开关。用来确认芯片当前
-        # 是否已经靠自动空闲降到 Green（3.3mA 档），还是仍停在 Normal
-        - lambda: |-
-            uint8_t reg[2] = {0x80, 0x47};
-            uint8_t cfg[16] = {0};
-            if ((int) id(i2c_bus)->write(0x5D, reg, 2) == 0 &&
-                (int) id(i2c_bus)->read(0x5D, cfg, sizeof(cfg)) == 0) {
-              ESP_LOGI("gt911cfg", "ver=%d msw1=%02X msw2=%02X lpctl=%02X refresh=%02X",
-                       cfg[0], cfg[6], cfg[7], cfg[14], cfg[15]);
-            } else {
-              ESP_LOGW("gt911cfg", "read config failed");
-            }
         - component.update: scd41
         # 开机对时：时间无效才开 WiFi，同步完立即关射频（见 net_boot_sync）
         - script.execute: net_boot_sync
@@ -188,8 +114,8 @@ api:
   # 默认 15min 会在无客户端时周期重启，表现为屏幕自己亮起并回到「模拟」状态。
   reboot_timeout: 0s
 
-# 全局变量（restore_value）按各自 update_interval 检查并写入 RAM 缓冲，
-# 这里把合并落盘（NVS 刷写）也放到 10 分钟节拍（默认 60s 会每分钟叫醒主循环）
+# 只有亮度/自动息屏两个设置写 NVS；10 分钟检查变化并合并落盘
+# （默认 60s 会每分钟叫醒主循环）
 preferences:
   flash_write_interval: 10min
 
@@ -224,54 +150,10 @@ time:
 globals:
   - id: g_co2
     type: float
-  # 黑匣子：复位历史，"复位原因/上次运行秒数" 逗号分隔，最多 20 条。
-  # 默认容量只有 64 字节（含 1 字节长度前缀），20 条会写到一半就静默丢弃，
-  # 所以必须显式放大。254 是 schema 允许的最大值（实际分配 255 字节）。
-  - id: g_boot_log
-    type: std::string
-    restore_value: true
-    update_interval: 10min
-    max_restore_data_length: 254
-    initial_value: '""'
-  # 亮/熄屏事件："L分钟来源; D分钟;"（来源 T=触摸；M=运动为旧版遗留值），存 NVS、开机打印。
-  # 用来核对"屏幕实际醒着多久"——熄屏功耗的大头是屏幕，亮得比预期多就是耗电元凶。
-  - id: g_screen_log
-    type: std::string
-    restore_value: yes
-    update_interval: 10min
-    max_restore_data_length: 254
-    initial_value: '""'
-  # 本次点亮是谁触发的：1 触摸（2=运动为旧版遗留值），供上面的记录使用
-  - id: g_wake_src
-    type: int
-    initial_value: '0'
-  # 耗电日志：每 30 分钟一条 "开机分钟:0.01V;"，存 NVS，重启时整段打印。
-  # ESPHome 的 string global 上限 254 字节（不是可选项，schema 写死），
-  # 一条约 10 字节 → 约 23 条 ≈ 11 小时，够看一整次放电。
-  # ponytail: 254 字节天花板；要看更长的曲线就自己用 nvs_flash 存 blob，不值得为它加这套东西
-  - id: g_bat_log
-    type: std::string
-    restore_value: yes
-    update_interval: 10min
-    max_restore_data_length: 254
-    initial_value: '""'
-  # 耗电日志 B 段：A 段写满后整段挪过来，开机时 B+A 拼接打印，历史翻倍
-  - id: g_bat_log_b
-    type: std::string
-    restore_value: yes
-    update_interval: 10min
-    max_restore_data_length: 254
-    initial_value: '""'
   # 联网维护窗口是否开启（设置页「联网维护」按钮，见 net_window 脚本）
   - id: g_net_win
     type: bool
     initial_value: 'false'
-  # 心跳：随 tick 更新当前运行秒数，NVS 每 30 分钟落盘；重启后据此推算上次跑了多久
-  - id: g_uptime_mark
-    type: uint32_t
-    restore_value: true
-    update_interval: 30min
-    initial_value: '0'
   - id: g_temp
     type: float
   - id: g_hum
@@ -372,15 +254,6 @@ light:
 
 button:
   - platform: template
-    name: "diag dump"
-    id: btn_diag_dump
-    entity_category: diagnostic
-    on_press:
-      - lambda: |-
-          ESP_LOGI("batcurve", "A:%s", id(g_bat_log).c_str());
-          ESP_LOGI("batcurve", "B:%s", id(g_bat_log_b).c_str());
-          ESP_LOGI("boot", "hist=%s", id(g_boot_log).c_str());
-  - platform: template
     name: "mijia unbind"
     id: btn_mijia_unbind
     entity_category: diagnostic
@@ -408,11 +281,6 @@ script:
                       id(g_asleep) = true;
                       id(miot_t3pro_comp)->set_screen_on(false);
                       id(lcd)->panel_sleep_in();
-                      char e[12];
-                      snprintf(e, sizeof(e), "D%u;", (unsigned) (millis() / 60000));
-                      std::string s = id(g_screen_log) + e;
-                      if (s.size() > 250) s = s.substr(s.find(';', s.size() - 250) + 1);
-                      id(g_screen_log) = s;
                   - lvgl.pause:
                   - lambda: |-
                       // 普通模式触摸唤醒：无触摸后 GT911 自动降入 Green 低功耗
@@ -452,12 +320,6 @@ script:
                 id(pm_hold_cmp)->restore_touch_irq();
                 id(lcd)->panel_sleep_out();
                 ESP_LOGI("wakeperf", "panel rebuild+sleep_out %ums", (unsigned) (millis() - t0));
-                char e[16];
-                snprintf(e, sizeof(e), "L%u%c;", (unsigned) (millis() / 60000),
-                         id(g_wake_src) == 1 ? 'T' : (id(g_wake_src) == 2 ? 'M' : '?'));
-                std::string s = id(g_screen_log) + e;
-                if (s.size() > 250) s = s.substr(s.find(';', s.size() - 250) + 1);
-                id(g_screen_log) = s;
             # 面板没重建出来就别继续（别开背光装醒着），等下次触摸
             - if:
                 condition:
@@ -519,11 +381,6 @@ script:
                 id(g_asleep) = true;
                 id(miot_t3pro_comp)->set_screen_on(false);
                 id(lcd)->panel_sleep_in();
-                char e[12];
-                snprintf(e, sizeof(e), "D%u;", (unsigned) (millis() / 60000));
-                std::string s = id(g_screen_log) + e;
-                if (s.size() > 250) s = s.substr(s.find(';', s.size() - 250) + 1);
-                id(g_screen_log) = s;
             - lvgl.pause:
             - lambda: |-
                 id(pm_hold_cmp)->disable_touch_irq();
@@ -554,9 +411,7 @@ script:
               // 低电不亮屏，但状态已经读掉，浅睡不会因此反复醒
               return hit && !id(g_lowbat);
           then:
-            - lambda: |-
-                id(g_wake_src) = 1;
-                id(g_active_ms) = millis();
+            - lambda: id(g_active_ms) = millis();
             - script.execute: screen_wake
 
   # 开机对时：没接 RTC 电池，断电后时间无效才开一次 WiFi 让 SNTP 同步；
@@ -688,8 +543,6 @@ script:
           id(g_hum)  = hum;
           // 同步给米家 BLE（温湿度计 3 Pro 模拟，广播每 1.5s 轮换读这组值）
           id(miot_t3pro_comp)->set_readings(temp, hum, co2);
-          // 运行秒数心跳（黑匣子）：亮屏每秒、熄屏每轮读数都会更新
-          id(g_uptime_mark) = (uint32_t) (millis() / 1000);
 
           // ---- 电量采样 + 低电保护 ----
           // 必须放在熄屏早退之前：界面熄屏时不用刷新，但过放保护得一直跑
@@ -731,26 +584,7 @@ script:
             }
           }
 
-          // ---- 耗电日志：每 30 分钟一条，写进 NVS，重启时整段打印 ----
-          // 时间轴用开机分钟数：没有 RTC，重启后归零正好标出新的运行段
-          static uint32_t bat_log_slot = 0xFFFFFFFF;
-          uint32_t bat_slot = millis() / 1800000UL;
-          if (bat_mv >= 0 && bat_slot != bat_log_slot) {
-            bat_log_slot = bat_slot;
-            char e[16];
-            // 单位是 0.01V（4.12V -> 412），比毫伏少一个字符
-            snprintf(e, sizeof(e), "%u:%d;", (unsigned) (millis() / 60000), bat_mv);
-            std::string s = id(g_bat_log) + e;
-            if (s.size() > 250) {
-              // 单条 global 上限 254 字节（schema 写死）：A 段写满后整段挪到 B，
-              // A 从空重新攒。开机打印 B+A，覆盖约 23 小时（2×~23 条）
-              id(g_bat_log_b) = id(g_bat_log);
-              s = e;
-            }
-            id(g_bat_log) = s;
-          }
-
-          // 熄屏期间到此为止：只维护数据缓存和电量/耗电记录，一个 LVGL 调用都不做。
+          // 熄屏期间到此为止：只维护数据缓存和低电保护，一个 LVGL 调用都不做。
           // 否则每秒都会 invalidate 一次，LVGL 白白重绘 + 往 PSRAM 搬 614KB。
           if (id(g_asleep)) return;
 
@@ -972,7 +806,6 @@ touchscreen:
           condition:
             light.is_off: backlight
           then:
-            - lambda: id(g_wake_src) = 1;
             - script.execute: screen_wake
 
 # ---------------- 传感器 ----------------
@@ -1105,19 +938,18 @@ lvgl:
             text: "--:--"
             text_font: num36
             text_color: 0xD8E1E5
-            align: TOP_RIGHT
-            x: -110
-            y: 30
+            align: TOP_MID
+            y: 24
 
-        # ---- 电量（时钟下方，设置按钮正下方一列）----
+        # ---- 电量（左上角，与时钟同一行）----
         - label:
             id: bat_label
             text: "--"
             text_font: num24
             text_color: 0x9AA9B1
-            align: TOP_RIGHT
-            x: -24
-            y: 86
+            align: TOP_LEFT
+            x: 24
+            y: 33
 
         # ---- 设置入口 64x64 ----
         - obj:
@@ -1149,8 +981,8 @@ lvgl:
             text_font: cn22
             text_color: 0xFF9F0A
             align: TOP_LEFT
-            x: 26
-            y: 100
+            x: 24
+            y: 82
 
         # ---- CO2 圆环 320x320，底部开口 270° ----
         - arc:

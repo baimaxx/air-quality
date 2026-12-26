@@ -182,8 +182,8 @@ static void fcnt_save(void)
     nvs_close(h);
 }
 
-/* frame_cnt 掉电不回跳（防重放），每 10 帧落一次盘；上电再跳加一段，
- * 避免重启后从落盘值续发落在网关已见计数后面，被当重放整包丢弃 */
+/* frame_cnt 掉电不回跳（防重放），每 4096 帧落一次盘；上电再跳加 20000
+ * （远大于落盘间隔），重启后必落在网关已见计数之上，不会被当重放整包丢弃 */
 static void fcnt_load(void)
 {
     uint32_t v = 1;
@@ -615,7 +615,7 @@ void miot_t3pro_core_poll(void)
                 s_last_adv = t;
                 s_idx = (s_idx + 1) % FRAME_SLOTS;
                 s_fcnt++;
-                if ((s_fcnt % 10) == 0) fcnt_save();
+                if ((s_fcnt % 4096) == 0) fcnt_save();
                 if (build_frame(s_idx) >= 0) {
                     adv_refresh();
                     ESP_LOGD(TAG, "adv#%d %-13s frame=%dB cnt=%lu",
