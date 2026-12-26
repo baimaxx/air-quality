@@ -6,6 +6,7 @@
  *   1. 注册真机对齐的 12 个特征值（0001/0002/0004/0010/0013/0014/0016-0018/0019/001A/001B）
  *   2. 把 GATT 写事件分发给对应状态机
  *   3. 提供 notify 出口（按通道选特征值句柄）
+ * 另注册秒秒测私有服务 ebe0ccb0（14 个特征），ebe0ccc1 推送实时温/湿/电池/CO₂。
  *
  * 通道分工（docs/protocol.md §1）：
  *   0x0010  App→设备：0xA4 建链 / 0xA2 注册 / 0x24 登录；设备→App：结果码 0x11/0x21
@@ -59,6 +60,15 @@ int gatt_miot_notify_spec(void *user, const uint8_t *d, size_t len);
 /** 认证通道 notify 出口，塞给 miot_auth_port_t.notify_0010 / notify_0019 */
 int gatt_miot_notify_auth_0010(void *user, const uint8_t *d, size_t len);
 int gatt_miot_notify_auth_0019(void *user, const uint8_t *d, size_t len);
+
+/** 秒秒测私有服务 ebe0ccb0 的实时读数（温/湿/CO₂/电量），由核心在读数变化时喂入 */
+void gatt_miot_set_mmc_env(float temp_c, uint8_t hum_pct, uint16_t co2_ppm, uint8_t batt_pct);
+
+/** App 是否已订阅 ebe0ccc1（实时读数通知） */
+int gatt_miot_mmc_subscribed(void);
+
+/** 往 ebe0ccc1 推一帧 7 字节实时读数（温度*100/湿度/电池mV/CO₂） */
+void gatt_miot_notify_mmc_data(void);
 
 #ifdef __cplusplus
 }

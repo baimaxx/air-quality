@@ -116,6 +116,7 @@ static uint8_t  s_flen;
 static int      s_logged_in;
 static int      s_was_bound;
 static uint32_t s_last_spec;    /* 上一次 spec 属性上报时刻 */
+static uint32_t s_last_mmc_ms;  /* 上一次 ebe0ccc1 实时读数通知时刻 */
 static uint32_t s_login_ms;     /* 本次登录完成时刻（F0 重发计时起点） */
 static uint32_t s_rx_base;      /* 登录时的 App spec 帧计数 */
 static uint8_t  s_f0_retry;     /* 已补发的 F0 次数 */
@@ -364,6 +365,7 @@ static int gap_event_cb(struct ble_gap_event *event, void *arg)
     case BLE_GAP_EVENT_CONNECT:
         if (event->connect.status == 0) {
             gatt_miot_on_connect(event->connect.conn_handle, BLE_ATT_MTU_DFLT);
+            s_last_mmc_ms = 0;
             ble_gap_adv_stop();
             t3log(2, "phone connected -> adv stopped");
         } else {
@@ -473,6 +475,7 @@ void miot_t3pro_core_set_readings(float temp_c, float hum_pct, float co2_ppm)
     /* spec GET 读的是 t3pro 属性表缓存（原先只在建广播帧时刷新，手机连着时
      * 读数变了 GET 会拿到旧值），读数一变就同步过去 */
     t3pro_update((float) v_temp / 10.0f, v_hum, v_co2, v_batt);
+    gatt_miot_set_mmc_env((float) v_temp / 10.0f, v_hum, v_co2, v_batt);
 }
 
 void miot_t3pro_core_set_usb_connected(bool on)
@@ -510,7 +513,10 @@ void miot_t3pro_core_set_battery(uint8_t batt)
 {
     if (batt == v_batt) return;
     v_batt = batt;
-    if (s_inited) t3pro_update((float) v_temp / 10.0f, v_hum, v_co2, v_batt);
+    if (s_inited) {
+        t3pro_update((float) v_temp / 10.0f, v_hum, v_co2, v_batt);
+        gatt_miot_set_mmc_env((float) v_temp / 10.0f, v_hum, v_co2, v_batt);
+    }
 }
 
 void miot_t3pro_core_init(void)
@@ -572,6 +578,7 @@ void miot_t3pro_core_init(void)
     gatt_miot_register_svcs();
     gatt_miot_bind(&s_auth, &s_dev);
     gatt_miot_set_pid(T3PRO_PID);
+    gatt_miot_set_mmc_env((float) v_temp / 10.0f, v_hum, v_co2, v_batt);
     ble_att_set_preferred_mtu(247);
 
     nimble_port_freertos_init(host_task);
@@ -628,22 +635,29 @@ void miot_t3pro_core_poll(void)
             ble_gap_adv_stop();
             t3log(2, "asleep -> adv stopped");
         }
-    } else if (s_logged_in) {
-        /* App 登录后迟迟不发任何 spec 帧（版本交换请求没来）：补发 F0 握手。
-         * 实测有几次 App 收了 F0 却沉默一整分钟，补发后能重新拉起；App 一旦
-         * 开始发 spec 帧（rx 计数变化）就停止补发。 */
-        if (miot_device_rx_spec_count() == s_rx_base && s_f0_retry < 3 &&
-            t - s_login_ms >= (uint32_t) (s_f0_retry + 1) * 1500) {
-            s_f0_retry++;
-            t3log(1, "no spec frame from app after %lums -> resend F0 #%d",
-                     (unsigned long) (t - s_login_ms), s_f0_retry);
-            miot_device_send_version_reply(&s_dev, (uint16_t) (s_dev.tid++));
+    } else {
+        /* 私有服务 ebe0ccc1：手机订阅后每秒推一帧温/湿/电池/CO₂ 实时读数 */
+        if (gatt_miot_mmc_subscribed() && t - s_last_mmc_ms >= 1000) {
+            s_last_mmc_ms = t;
+            gatt_miot_notify_mmc_data();
         }
-        if (t - s_last_spec >= 5000) {
-            s_last_spec = t;
-            spec_report();
-            t3log(2, "spec pushed (%.1fC / %u%% / %uppm / batt %u%%)",
-                     (double) v_temp / 10.0, v_hum, v_co2, v_batt);
+        if (s_logged_in) {
+            /* App 登录后迟迟不发任何 spec 帧（版本交换请求没来）：补发 F0 握手。
+             * 实测有几次 App 收了 F0 却沉默一整分钟，补发后能重新拉起；App 一旦
+             * 开始发 spec 帧（rx 计数变化）就停止补发。 */
+            if (miot_device_rx_spec_count() == s_rx_base && s_f0_retry < 3 &&
+                t - s_login_ms >= (uint32_t) (s_f0_retry + 1) * 1500) {
+                s_f0_retry++;
+                t3log(1, "no spec frame from app after %lums -> resend F0 #%d",
+                         (unsigned long) (t - s_login_ms), s_f0_retry);
+                miot_device_send_version_reply(&s_dev, (uint16_t) (s_dev.tid++));
+            }
+            if (t - s_last_spec >= 5000) {
+                s_last_spec = t;
+                spec_report();
+                t3log(2, "spec pushed (%.1fC / %u%% / %uppm / batt %u%%)",
+                         (double) v_temp / 10.0, v_hum, v_co2, v_batt);
+            }
         }
     }
 }
