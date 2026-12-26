@@ -4,10 +4,8 @@
  */
 #include "gatt_miot.h"
 
-#include <math.h>
 #include <string.h>
 #include <stdio.h>
-#include <time.h>
 
 #include "miot_log.h"
 #include "nimble/nimble_port.h"
@@ -60,51 +58,13 @@ static uint16_t s_mtu = BLE_ATT_MTU_DFLT;
 static uint16_t s_h01, s_h02, s_h04, s_h10, s_h13, s_h14;
 static uint16_t s_h16, s_h17, s_h18, s_h19, s_h1a, s_h1b;
 
-/* 秒秒测私有服务 ebe0ccb0（真机 3 Pro MJWSD07MMC 抓包）：米家标准插件模板
- * SensorHTHomeMiaomiaoce 从 ebe0ccc1 取实时读数，3 Pro 的 7 字节格式
- * 依次是 int16 温度*100、u8 湿度、u16 电池 mV、u16 CO₂ ppm。 */
-#define MMC_UUID(code) BLE_UUID128_INIT(0xa6, 0xa3, 0x7d, 0x99, 0xf2, 0x6f, 0x1a, 0x8a, \
-                                       0x0c, 0x4b, 0x0a, 0x7a, (code), 0xcc, 0xe0, 0xeb)
-static const ble_uuid128_t s_mmc_svc_uuid = MMC_UUID(0xb0);
-static const ble_uuid128_t s_mmc_ccb1_uuid = MMC_UUID(0xb1);
-static const ble_uuid128_t s_mmc_ccbd_uuid = MMC_UUID(0xbd);
-static const ble_uuid128_t s_mmc_ccb7_uuid = MMC_UUID(0xb7);
-static const ble_uuid128_t s_mmc_ccb9_uuid = MMC_UUID(0xb9);
-static const ble_uuid128_t s_mmc_ccba_uuid = MMC_UUID(0xba);
-static const ble_uuid128_t s_mmc_ccbb_uuid = MMC_UUID(0xbb);
-static const ble_uuid128_t s_mmc_ccbc_uuid = MMC_UUID(0xbc);
-static const ble_uuid128_t s_mmc_ccbe_uuid = MMC_UUID(0xbe);
-static const ble_uuid128_t s_mmc_ccc1_uuid = MMC_UUID(0xc1);
-static const ble_uuid128_t s_mmc_ccc2_uuid = MMC_UUID(0xc2);
-static const ble_uuid128_t s_mmc_cccd_uuid = MMC_UUID(0xcd);
-static const ble_uuid128_t s_mmc_ccc8_uuid = MMC_UUID(0xc8);
-static const ble_uuid128_t s_mmc_ccd9_uuid = MMC_UUID(0xd9);
-static const ble_uuid128_t s_mmc_cced_uuid = MMC_UUID(0xed);
-
-static uint16_t s_hb1, s_hbd, s_hb7, s_hb9, s_hba, s_hbb, s_hbc, s_hbe;
-static uint16_t s_hc1, s_hc2, s_hcd, s_hc8, s_hd9, s_hed;
-
-static float    s_env_temp = 25.0f;
-static uint8_t  s_env_hum = 50;
-static uint16_t s_env_co2 = 600;
-static uint8_t  s_env_batt = 90;
-static uint8_t  s_mmc_ccb1[16] = { 0x3c };
-static uint8_t  s_mmc_ccb1_len = 1;
-static uint8_t  s_mmc_ccbd[4] = { 0x00, 0x01, 0x00, 0x00 };
-static uint8_t  s_mmc_time[8];
-static uint8_t  s_mmc_time_len;
-static uint8_t  s_mmc_unit;
-static uint8_t  s_mmc_notify_size;
-static uint8_t  s_mmc_time_mode;
-static uint32_t s_mmc_index;
-
 /* 订阅状态（按 CCCD 的 attr handle 记）与本帧来路面。
  * ★这两个是「App 收不到应答」的根因：登录后 App 把 ag2 帧写到 **0x001A**，
  *   设备却把 ACK/应答一律 notify 到 0x0010 / 0x0019 —— App 在 001A 上收不到，
  *   于是每 6 秒重发同一条 `00 00 00 00 01 00`，spec 请求一条都不发。
  *   实测对照 _rb10.log（multi_dev 成功那轮）：App 第一帧 ag2 ACK 之后 60ms
  *   就发版本交换 `01 00 00 00 …`；我们这一版卡在同一位置。 */
-static uint8_t  s_sub[128];
+static uint8_t  s_sub[64];
 static uint16_t s_rx_chan;
 
 void gatt_miot_on_subscribe(uint16_t attr_handle, int notify)
@@ -301,204 +261,6 @@ static int gatt_access(uint16_t conn_handle, uint16_t attr_handle,
     return 0;
 }
 
-static int mmc_build_ccc1(uint8_t out[7])
-{
-    int16_t t100 = (int16_t) lroundf(s_env_temp * 100.0f);
-    uint16_t mv = (uint16_t) (3000 + (uint16_t) s_env_batt * 12);
-    out[0] = (uint8_t) (t100 & 0xFF);
-    out[1] = (uint8_t) ((uint16_t) t100 >> 8);
-    out[2] = s_env_hum;
-    out[3] = (uint8_t) (mv & 0xFF);
-    out[4] = (uint8_t) (mv >> 8);
-    out[5] = (uint8_t) (s_env_co2 & 0xFF);
-    out[6] = (uint8_t) (s_env_co2 >> 8);
-    return 7;
-}
-
-static int mmc_build_time(uint8_t out[6])
-{
-    if (s_mmc_time_len) {
-        uint8_t n = s_mmc_time_len > 6 ? 6 : s_mmc_time_len;
-        memcpy(out, s_mmc_time, n);
-        return n;
-    }
-    uint32_t ts = (uint32_t) time(NULL);
-    out[0] = (uint8_t) (ts & 0xFF);
-    out[1] = (uint8_t) ((ts >> 8) & 0xFF);
-    out[2] = (uint8_t) ((ts >> 16) & 0xFF);
-    out[3] = (uint8_t) ((ts >> 24) & 0xFF);
-    out[4] = 8;
-    out[5] = 0;
-    return 6;
-}
-
-static int mmc_gatt_access(uint16_t conn_handle, uint16_t attr_handle,
-                           struct ble_gatt_access_ctxt *ctxt, void *arg)
-{
-    (void) conn_handle;
-    (void) arg;
-
-    if (ctxt->op == BLE_GATT_ACCESS_OP_READ_CHR) {
-        GLOGI("mmc rd h=%u", attr_handle);
-        if (attr_handle == s_hc1) {
-            uint8_t d[7];
-            mmc_build_ccc1(d);
-            return os_mbuf_append(ctxt->om, d, sizeof(d));
-        }
-        if (attr_handle == s_hb1) return os_mbuf_append(ctxt->om, s_mmc_ccb1, s_mmc_ccb1_len);
-        if (attr_handle == s_hbd) return os_mbuf_append(ctxt->om, s_mmc_ccbd, sizeof(s_mmc_ccbd));
-        if (attr_handle == s_hb7) {
-            uint8_t d[8];
-            int n = mmc_build_time(d);
-            return os_mbuf_append(ctxt->om, d, (uint16_t) n);
-        }
-        if (attr_handle == s_hb9) {
-            static const uint8_t zero8[8] = { 0 };
-            return os_mbuf_append(ctxt->om, zero8, sizeof(zero8));
-        }
-        if (attr_handle == s_hba) {
-            uint8_t d[4] = {
-                (uint8_t) (s_mmc_index & 0xFF), (uint8_t) ((s_mmc_index >> 8) & 0xFF),
-                (uint8_t) ((s_mmc_index >> 16) & 0xFF), (uint8_t) ((s_mmc_index >> 24) & 0xFF)
-            };
-            return os_mbuf_append(ctxt->om, d, sizeof(d));
-        }
-        if (attr_handle == s_hbb || attr_handle == s_hbc) return 0;
-        if (attr_handle == s_hbe) return os_mbuf_append(ctxt->om, &s_mmc_unit, 1);
-        if (attr_handle == s_hc2) return os_mbuf_append(ctxt->om, &s_mmc_notify_size, 1);
-        if (attr_handle == s_hcd) return os_mbuf_append(ctxt->om, &s_env_batt, 1);
-        if (attr_handle == s_hc8) {
-            static const uint8_t disc[4] = { 0x0C, 0x0C, 0x0C, 0x08 };
-            return os_mbuf_append(ctxt->om, disc, sizeof(disc));
-        }
-        if (attr_handle == s_hd9) {
-            static const char misn[] = "MJWSD07MMC";
-            return os_mbuf_append(ctxt->om, misn, sizeof(misn) - 1);
-        }
-        if (attr_handle == s_hed) return os_mbuf_append(ctxt->om, &s_mmc_time_mode, 1);
-        return 0;
-    }
-
-    if (ctxt->op != BLE_GATT_ACCESS_OP_WRITE_CHR) return 0;
-
-    if (OS_MBUF_PKTLEN(ctxt->om) > 32) return BLE_ATT_ERR_INVALID_ATTR_VALUE_LEN;
-    uint8_t buf[32];
-    uint16_t got = 0;
-    if (ble_hs_mbuf_to_flat(ctxt->om, buf, sizeof(buf), &got) != 0) {
-        return BLE_ATT_ERR_UNLIKELY;
-    }
-    GLOGI("mmc wr h=%u len=%u", attr_handle, got);
-
-    if (attr_handle == s_hb1 && got) {
-        s_mmc_ccb1_len = got > sizeof(s_mmc_ccb1) ? sizeof(s_mmc_ccb1) : (uint8_t) got;
-        memcpy(s_mmc_ccb1, buf, s_mmc_ccb1_len);
-    } else if (attr_handle == s_hbd && got) {
-        memcpy(s_mmc_ccbd, buf, got > sizeof(s_mmc_ccbd) ? sizeof(s_mmc_ccbd) : got);
-    } else if (attr_handle == s_hb7 && got) {
-        s_mmc_time_len = got > sizeof(s_mmc_time) ? sizeof(s_mmc_time) : (uint8_t) got;
-        memcpy(s_mmc_time, buf, s_mmc_time_len);
-    } else if (attr_handle == s_hba && got >= 4) {
-        s_mmc_index = (uint32_t) buf[0] | ((uint32_t) buf[1] << 8) |
-                      ((uint32_t) buf[2] << 16) | ((uint32_t) buf[3] << 24);
-    } else if (attr_handle == s_hbe && got) {
-        s_mmc_unit = buf[0];
-    } else if (attr_handle == s_hc2 && got) {
-        s_mmc_notify_size = buf[0];
-    } else if (attr_handle == s_hed && got) {
-        s_mmc_time_mode = buf[0];
-    }
-    return 0;
-}
-
-static const struct ble_gatt_chr_def s_mmc_chrs[] = {
-    {
-        .uuid = &s_mmc_ccb1_uuid.u,
-        .access_cb = mmc_gatt_access,
-        .flags = BLE_GATT_CHR_F_READ | BLE_GATT_CHR_F_WRITE |
-                 BLE_GATT_CHR_F_WRITE_NO_RSP | BLE_GATT_CHR_F_NOTIFY,
-        .val_handle = &s_hb1,
-    },
-    {
-        .uuid = &s_mmc_ccbd_uuid.u,
-        .access_cb = mmc_gatt_access,
-        .flags = BLE_GATT_CHR_F_READ | BLE_GATT_CHR_F_WRITE | BLE_GATT_CHR_F_WRITE_NO_RSP,
-        .val_handle = &s_hbd,
-    },
-    {
-        .uuid = &s_mmc_ccb7_uuid.u,
-        .access_cb = mmc_gatt_access,
-        .flags = BLE_GATT_CHR_F_READ | BLE_GATT_CHR_F_WRITE | BLE_GATT_CHR_F_WRITE_NO_RSP,
-        .val_handle = &s_hb7,
-    },
-    {
-        .uuid = &s_mmc_ccb9_uuid.u,
-        .access_cb = mmc_gatt_access,
-        .flags = BLE_GATT_CHR_F_READ,
-        .val_handle = &s_hb9,
-    },
-    {
-        .uuid = &s_mmc_ccba_uuid.u,
-        .access_cb = mmc_gatt_access,
-        .flags = BLE_GATT_CHR_F_READ | BLE_GATT_CHR_F_WRITE | BLE_GATT_CHR_F_WRITE_NO_RSP,
-        .val_handle = &s_hba,
-    },
-    {
-        .uuid = &s_mmc_ccbb_uuid.u,
-        .access_cb = mmc_gatt_access,
-        .flags = BLE_GATT_CHR_F_READ,
-        .val_handle = &s_hbb,
-    },
-    {
-        .uuid = &s_mmc_ccbc_uuid.u,
-        .access_cb = mmc_gatt_access,
-        .flags = BLE_GATT_CHR_F_NOTIFY,
-        .val_handle = &s_hbc,
-    },
-    {
-        .uuid = &s_mmc_ccbe_uuid.u,
-        .access_cb = mmc_gatt_access,
-        .flags = BLE_GATT_CHR_F_READ | BLE_GATT_CHR_F_WRITE | BLE_GATT_CHR_F_WRITE_NO_RSP,
-        .val_handle = &s_hbe,
-    },
-    {
-        .uuid = &s_mmc_ccc1_uuid.u,
-        .access_cb = mmc_gatt_access,
-        .flags = BLE_GATT_CHR_F_READ | BLE_GATT_CHR_F_NOTIFY,
-        .val_handle = &s_hc1,
-    },
-    {
-        .uuid = &s_mmc_ccc2_uuid.u,
-        .access_cb = mmc_gatt_access,
-        .flags = BLE_GATT_CHR_F_READ | BLE_GATT_CHR_F_WRITE | BLE_GATT_CHR_F_WRITE_NO_RSP,
-        .val_handle = &s_hc2,
-    },
-    {
-        .uuid = &s_mmc_cccd_uuid.u,
-        .access_cb = mmc_gatt_access,
-        .flags = BLE_GATT_CHR_F_READ,
-        .val_handle = &s_hcd,
-    },
-    {
-        .uuid = &s_mmc_ccc8_uuid.u,
-        .access_cb = mmc_gatt_access,
-        .flags = BLE_GATT_CHR_F_READ | BLE_GATT_CHR_F_WRITE | BLE_GATT_CHR_F_WRITE_NO_RSP,
-        .val_handle = &s_hc8,
-    },
-    {
-        .uuid = &s_mmc_ccd9_uuid.u,
-        .access_cb = mmc_gatt_access,
-        .flags = BLE_GATT_CHR_F_READ,
-        .val_handle = &s_hd9,
-    },
-    {
-        .uuid = &s_mmc_cced_uuid.u,
-        .access_cb = mmc_gatt_access,
-        .flags = BLE_GATT_CHR_F_READ | BLE_GATT_CHR_F_WRITE | BLE_GATT_CHR_F_WRITE_NO_RSP,
-        .val_handle = &s_hed,
-    },
-    { 0 },
-};
-
 static const struct ble_gatt_chr_def s_chrs[] = {
     {
         /* 0x0001 Token：真机存在（write+notify，无 READ）。标准 ECDH 型号不用它，
@@ -597,11 +359,6 @@ static const struct ble_gatt_svc_def s_svcs[] = {
         .uuid = &s_svc_uuid.u,
         .characteristics = s_chrs,
     },
-    {
-        .type = BLE_GATT_SVC_TYPE_PRIMARY,
-        .uuid = &s_mmc_svc_uuid.u,
-        .characteristics = s_mmc_chrs,
-    },
     { 0 },
 };
 
@@ -617,8 +374,8 @@ void gatt_miot_register_svcs(void)
         GLOGE("add_svcs rc=%d", rc);
         return;
     }
-    GLOGI("0xFE95 (12 chrs) + ebe0ccb0 (14 chrs: ccb1/ccbd/ccb7/ccb9/ccba/ccbb/ccbc/"
-          "ccbe/ccc1/ccc2/cccd/ccc8/ccd9/cced) registered");
+    GLOGI("0xFE95 service registered (12 chrs: 0001/0002/0004/0010/0013/0014/"
+                  "0016/0017/0018/0019/001A/001B — 与真机逐条一致)");
 }
 
 void gatt_miot_bind(miot_auth_t *auth, miot_device_t *dev)
@@ -655,10 +412,6 @@ void gatt_miot_dump_handles(void)
                   "0016=%u 0017=%u 0018=%u 0019=%u 001A=%u 001B=%u",
              s_h01, s_h02, s_h04, s_h10, s_h13, s_h14,
              s_h16, s_h17, s_h18, s_h19, s_h1a, s_h1b);
-    GLOGI("mmc handles: ccb1=%u ccbd=%u ccb7=%u ccb9=%u ccba=%u ccbb=%u ccbc=%u "
-                  "ccbe=%u ccc1=%u ccc2=%u cccd=%u ccc8=%u ccd9=%u cced=%u",
-             s_hb1, s_hbd, s_hb7, s_hb9, s_hba, s_hbb, s_hbc, s_hbe,
-             s_hc1, s_hc2, s_hcd, s_hc8, s_hd9, s_hed);
 }
 
 void gatt_miot_on_mtu(uint16_t mtu)
@@ -738,26 +491,4 @@ int gatt_miot_notify_auth_0019(void *user, const uint8_t *d, size_t len)
      * （docs/known-issues §2.1 表 1）。登录完成后的 ag2 才改看本帧来路面。 */
     uint16_t h = (s_auth && miot_auth_is_logged_in(s_auth)) ? pick_chan(s_h19) : s_h19;
     return notify_chr(h, d, len);
-}
-
-void gatt_miot_set_mmc_env(float temp_c, uint8_t hum_pct, uint16_t co2_ppm, uint8_t batt_pct)
-{
-    s_env_temp = temp_c;
-    s_env_hum = hum_pct;
-    s_env_co2 = co2_ppm;
-    s_env_batt = batt_pct;
-}
-
-int gatt_miot_mmc_subscribed(void)
-{
-    return s_conn != BLE_HS_CONN_HANDLE_NONE && s_hc1 != 0 &&
-           s_hc1 < sizeof(s_sub) && s_sub[s_hc1];
-}
-
-void gatt_miot_notify_mmc_data(void)
-{
-    if (!gatt_miot_mmc_subscribed()) return;
-    uint8_t d[7];
-    mmc_build_ccc1(d);
-    notify_chr(s_hc1, d, sizeof(d));
 }
