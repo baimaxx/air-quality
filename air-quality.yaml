@@ -11,9 +11,8 @@
 #   BL    GPIO6 (PWM)
 #   MCU   ESP32-S3R8  16MB Flash / 8MB OPI PSRAM
 #
-# 界面（按 co2_monitor_ui_v3_5.html 落地）：
-#   1. 仪表页：CO2 圆环 + 六级方言分级徽标 + 温湿度
-#   2. 趋势页：最近 8 小时，每 30 分钟一根柱（16 根）+ 网格线 + 轴标签
+# 界面：
+#   仪表页：CO2 圆环 + 四级配色徽标 + 温湿度
 #   设置与校准走覆盖层 / 弹窗，不占主视图。
 #
 # 交互：触摸点亮背光，无动作 N 秒自动熄屏（N 可在设置里选）
@@ -21,8 +20,6 @@
 esphome:
   name: air-quality
   friendly_name: Air Quality Monitor
-  includes:
-    - pm_diag.h
   on_boot:
       # 注意：这里必须是 -100，不能提到 800。
       # globals 组件的 setup 优先级是 29，从 NVS 读回旧值就发生在 setup 里。
@@ -33,8 +30,8 @@ esphome:
       then:
         # ---- 黑匣子：把本次复位原因追加进历史 ----
         # 条目格式 "复位原因/上次运行秒数"，逗号分隔，最多保留 20 条。
-        # 上次运行秒数来自 g_uptime_mark 的心跳（每 10 分钟写一次 NVS），
-        # 精度 ±10 分钟；条目里是 0 说明上次运行不足 10 分钟就复位了。
+        # 上次运行秒数来自 g_uptime_mark 的心跳（随读数更新，NVS 每 30 分钟落盘），
+        # 精度约 ±30 分钟；条目里是 0 说明上次运行不足约 30 分钟就复位了。
         - lambda: |-
             const int reason = (int) esp_reset_reason();
             const uint32_t last_up = id(g_uptime_mark);
@@ -99,9 +96,6 @@ esphome:
             ESP_LOGI("batlog", "耗电曲线 %u+%u 字节（分钟:0.01V）: %s%s",
                      (unsigned) id(g_bat_log_b).size(), (unsigned) id(g_bat_log).size(),
                      id(g_bat_log_b).c_str(), id(g_bat_log).c_str());
-        - lambda: |-
-            ESP_LOGI("stallog", "stall log %u bytes: %s",
-                     (unsigned) id(g_stall_log).size(), id(g_stall_log).c_str());
         - lambda: |-
             ESP_LOGI("screenlog", "screen log %u bytes: %s",
                      (unsigned) id(g_screen_log).size(), id(g_screen_log).c_str());
@@ -185,7 +179,7 @@ miot_t3pro:
   battery: 90
 
 logger:
-  level: INFO
+  level: WARN
   # 板载 USB 是 USB-Serial-JTAG，不走 UART0
   hardware_uart: USB_SERIAL_JTAG
 
@@ -194,7 +188,7 @@ api:
   # 默认 15min 会在无客户端时周期重启，表现为屏幕自己亮起并回到「模拟」状态。
   reboot_timeout: 0s
 
-# 全局变量（restore_value）各自每 10 分钟检查一次并写入 RAM 缓冲，
+# 全局变量（restore_value）按各自 update_interval 检查并写入 RAM 缓冲，
 # 这里把合并落盘（NVS 刷写）也放到 10 分钟节拍（默认 60s 会每分钟叫醒主循环）
 preferences:
   flash_write_interval: 10min
@@ -215,7 +209,7 @@ wifi:
   fast_connect: true
   reboot_timeout: 0s
 
-# ---------------- 时间（顶栏时钟 / 趋势轴标签） ----------------
+# ---------------- 时间（顶栏时钟） ----------------
 # 没接 RTC 电池，断电后靠 SNTP；没同步到时间时显示 --:--。
 # SNTP 在 WiFi 连上的那一刻自动同步（WiFi 只在开机对时 / 联网维护窗口里开）。
 
@@ -251,14 +245,6 @@ globals:
   - id: g_wake_src
     type: int
     initial_value: '0'
-  # SCD41 掉线诊断：超时开始/恢复/只读探测结果，"S秒:电压:睡着; P秒:电压:Wxx:Rxx:X状态; R秒;"，
-  # 存 NVS，重启时整段打印（排查电池供电下偶发停更用）
-  - id: g_stall_log
-    type: std::string
-    restore_value: yes
-    update_interval: 10min
-    max_restore_data_length: 254
-    initial_value: '""'
   # 耗电日志：每 30 分钟一条 "开机分钟:0.01V;"，存 NVS，重启时整段打印。
   # ESPHome 的 string global 上限 254 字节（不是可选项，schema 写死），
   # 一条约 10 字节 → 约 23 条 ≈ 11 小时，够看一整次放电。
@@ -280,11 +266,11 @@ globals:
   - id: g_net_win
     type: bool
     initial_value: 'false'
-  # 心跳：每 10 分钟把当前运行秒数写进 NVS，重启后据此推算上次跑了多久
+  # 心跳：随 tick 更新当前运行秒数，NVS 每 30 分钟落盘；重启后据此推算上次跑了多久
   - id: g_uptime_mark
     type: uint32_t
     restore_value: true
-    update_interval: 10min
+    update_interval: 30min
     initial_value: '0'
   - id: g_temp
     type: float
@@ -310,10 +296,6 @@ globals:
   - id: g_active_ms
     type: uint32_t
     initial_value: '0'
-  # 最后一次拿到有效 CO2 采样的时间戳（判数据超时）
-  - id: g_last_ok_ms
-    type: uint32_t
-    initial_value: '0'
   # 熄屏前 3 秒是否已经做过渐暗，避免重复触发
   - id: g_dimmed
     type: bool
@@ -335,20 +317,6 @@ globals:
   - id: g_lowbat
     type: bool
     initial_value: 'false'
-  # 趋势历史：16 个 30 分钟格，逗号分隔存成字符串写进 NVS（断电重启接着画）
-  # 空槽用 nan 表示，统计和柱子都会跳过
-  - id: g_hist_str
-    type: std::string
-    restore_value: true
-    update_interval: 10min
-    max_restore_data_length: 200
-    initial_value: '""'
-  # 最后一格写入时的 Unix 时间戳，用来算关机期间空了几格
-  - id: g_hist_epoch
-    type: uint32_t
-    restore_value: true
-    update_interval: 10min
-    initial_value: '0'
 
 # ---------------- 总线 ----------------
 
@@ -409,7 +377,6 @@ button:
     entity_category: diagnostic
     on_press:
       - lambda: |-
-          pm_diag_report();
           ESP_LOGI("batcurve", "A:%s", id(g_bat_log).c_str());
           ESP_LOGI("batcurve", "B:%s", id(g_bat_log_b).c_str());
           ESP_LOGI("boot", "hist=%s", id(g_boot_log).c_str());
@@ -682,12 +649,8 @@ script:
     mode: single
     then:
       - lambda: |-
-          static bool bars_ready = false;
-          static uint32_t last_slot = 0;
-          static float hist[16] = {0};
-
           // ---- 四级分级（边界：<800 清新 / 800~1000 尚可 /
-          //      1000~2000 通风 / >2000 头蒙），圆环、徽标、柱子共用 ----
+          //      1000~2000 通风 / >2000 头蒙），圆环、徽标共用 ----
           auto level_of = [](float v, lv_color_t *c, lv_color_t *bg,
                              lv_color_t *bd, const char **name) {
             if (v < 800.0f) {
@@ -725,107 +688,8 @@ script:
           id(g_hum)  = hum;
           // 同步给米家 BLE（温湿度计 3 Pro 模拟，广播每 1.5s 轮换读这组值）
           id(miot_t3pro_comp)->set_readings(temp, hum, co2);
-
-          // ---- 趋势历史：从 NVS 恢复 ----
-          // 空槽记成 NaN，表示"这段时间没有数据"，不能拿当前值冒充
-          static bool hist_loaded = false;
-          static bool gap_fixed = false;
-          if (!hist_loaded) {
-            hist_loaded = true;
-            for (int i = 0; i < 16; i++) hist[i] = NAN;
-            const std::string &s = id(g_hist_str);
-            int idx = 0;
-            size_t pos = 0;
-            while (pos < s.size() && idx < 16) {
-              size_t comma = s.find(',', pos);
-              if (comma == std::string::npos) comma = s.size();
-              hist[idx++] = strtof(s.substr(pos, comma - pos).c_str(), nullptr);
-              pos = comma + 1;
-            }
-          }
-
-          // ---- 关机期间空掉的格子：等时间同步后补一次 ----
-          if (!gap_fixed) {
-            auto t = id(sntp_time).now();
-            if (t.is_valid()) {
-              gap_fixed = true;
-              uint32_t now_e = (uint32_t)t.timestamp;
-              if (id(g_hist_epoch) > 0 && now_e > id(g_hist_epoch)) {
-                uint32_t gap = (now_e - id(g_hist_epoch)) / 1800;
-                if (gap >= 16) {
-                  for (int i = 0; i < 16; i++) hist[i] = NAN;
-                  if (!sim) hist[15] = co2;
-                } else if (gap > 0) {
-                  for (int i = 0; i + gap < 16; i++) hist[i] = hist[i + gap];
-                  for (int i = 16 - gap; i < 16; i++) hist[i] = NAN;
-                }
-              }
-            }
-          }
-
-          // 全新设备没有历史：等第一条真实读数到达再补最新一格。
-          // 不能放在上面的恢复块里——开机第一个 tick 传感器还没数据（sim），
-          // 补格会被跳过且再也不会重试，趋势图会空半小时。
-          static bool hist_seeded = false;
-          if (!hist_seeded && !sim) {
-            hist_seeded = true;
-            bool any = false;
-            for (int i = 0; i < 16; i++)
-              if (!std::isnan(hist[i])) any = true;
-            if (!any) {
-              hist[15] = co2;
-              id(g_ui_force) = true;
-            }
-          }
-
-          // ---- 趋势历史 ----
-          // 必须放在熄屏早退之前：历史柱是按时间片推进的，睡一晚不推进图表就断了
-          lv_obj_t *bars[16] = {
-            id(bar0),  id(bar1),  id(bar2),  id(bar3),
-            id(bar4),  id(bar5),  id(bar6),  id(bar7),
-            id(bar8),  id(bar9),  id(bar10), id(bar11),
-            id(bar12), id(bar13), id(bar14), id(bar15)
-          };
-
-          // 时间片：按开机毫秒数每 30 分钟进一格（不再依赖"每秒调一次"的计数器，
-          // 本脚本亮屏时 1 秒一次、熄屏时 10 分钟一次）
-          uint32_t slot = millis() / 1800000UL;
-          if (!bars_ready) {
-            // 首格在上面恢复/播种时已经放好，这里只标记已初始化
-            bars_ready = true;
-            last_slot = slot;
-          } else if (!sim && slot != last_slot) {
-            // 只有真实数据才推进历史：模拟值是演示用的，写进 NVS 会把趋势弄脏
-            uint32_t d = slot - last_slot;
-            last_slot = slot;
-            if (d >= 16) {
-              for (int i = 0; i < 16; i++) hist[i] = NAN;
-            } else {
-              for (int i = 0; i + d < 16; i++) hist[i] = hist[i + d];
-              for (int i = 16 - d; i < 16; i++) hist[i] = NAN;
-            }
-            hist[15] = co2;
-
-            // 落盘：16 个值拼成逗号分隔字符串，交给 globals 写 NVS
-            std::string sv;
-            for (int i = 0; i < 16; i++) {
-              if (i) sv += ',';
-              if (std::isnan(hist[i])) {
-                sv += "nan";
-              } else {
-                char b[12];
-                snprintf(b, sizeof(b), "%.0f", hist[i]);
-                sv += b;
-              }
-            }
-            id(g_hist_str) = sv;
-            auto nt = id(sntp_time).now();
-            if (nt.is_valid()) id(g_hist_epoch) = (uint32_t)nt.timestamp;
-
-            // 历史整体左移了，柱状图必须重画一次；否则 CO2 数值没变时
-            // 会被下面的"值没变就跳过"判断挡住，柱子停在旧形状
-            id(g_ui_force) = true;
-          }
+          // 运行秒数心跳（黑匣子）：亮屏每秒、熄屏每轮读数都会更新
+          id(g_uptime_mark) = (uint32_t) (millis() / 1000);
 
           // ---- 电量采样 + 低电保护 ----
           // 必须放在熄屏早退之前：界面熄屏时不用刷新，但过放保护得一直跑
@@ -870,8 +734,9 @@ script:
           // ---- 耗电日志：每 30 分钟一条，写进 NVS，重启时整段打印 ----
           // 时间轴用开机分钟数：没有 RTC，重启后归零正好标出新的运行段
           static uint32_t bat_log_slot = 0xFFFFFFFF;
-          if (bat_mv >= 0 && slot != bat_log_slot) {
-            bat_log_slot = slot;
+          uint32_t bat_slot = millis() / 1800000UL;
+          if (bat_mv >= 0 && bat_slot != bat_log_slot) {
+            bat_log_slot = bat_slot;
             char e[16];
             // 单位是 0.01V（4.12V -> 412），比毫伏少一个字符
             snprintf(e, sizeof(e), "%u:%d;", (unsigned) (millis() / 60000), bat_mv);
@@ -885,21 +750,15 @@ script:
             id(g_bat_log) = s;
           }
 
-          // 熄屏期间到此为止：只维护数据缓存和趋势历史，一个 LVGL 调用都不做。
+          // 熄屏期间到此为止：只维护数据缓存和电量/耗电记录，一个 LVGL 调用都不做。
           // 否则每秒都会 invalidate 一次，LVGL 白白重绘 + 往 PSRAM 搬 614KB。
           if (id(g_asleep)) return;
-
-          // 数据超时：传感器 600 秒一个样本，超过 720 秒（漏一个周期）才算断
-          bool stale = !sim && id(g_last_ok_ms) != 0 &&
-                       (millis() - id(g_last_ok_ms)) > 720000UL;
 
           lv_color_t c, bg, bd;
           const char *level;
           level_of(co2, &c, &bg, &bd, &level);
 
-          lv_color_t gray = lv_color_hex(0x78848A);
-
-          // ---- 顶栏时钟 / 趋势轴起点（每分钟更新一次）----
+          // ---- 顶栏时钟（每分钟更新一次）----
           // 时钟放在"脏值判断"之前，因为它自己按分钟去重，和传感器数值无关
           static uint32_t last_min = 0xFFFFFFFF;
           auto now = id(sntp_time).now();
@@ -911,14 +770,8 @@ script:
             if (now.is_valid()) {
               snprintf(tb, sizeof(tb), "%02d:%02d", now.hour, now.minute);
               lv_label_set_text(id(clock_label), tb);
-              lv_label_set_text(id(clock_label2), tb);
-              uint32_t sm = (cur_min + 1440 - 480) % 1440;
-              snprintf(tb, sizeof(tb), "%02d:%02d", (int)(sm / 60), (int)(sm % 60));
-              lv_label_set_text(id(axis_start), tb);
             } else {
               lv_label_set_text(id(clock_label), "--:--");
-              lv_label_set_text(id(clock_label2), "--:--");
-              lv_label_set_text(id(axis_start), "--:--");
             }
             last_min = cur_min;
           }
@@ -943,41 +796,33 @@ script:
           // LVGL 的 set_style_* / set_width / set_height 每次调用都会 invalidate，
           // 即使值没变也会重绘。1 秒一次无条件刷新 = 每秒白搬一次几百 KB 的 PSRAM。
           static int  last_co2i = -1, last_tempi = -1, last_humi = -1;
-          static bool last_stale = false, last_sim = false;
+          static bool last_sim = false;
           int co2i = (int)(co2 + 0.5f);
           int tempi = (int)(temp * 10.0f);
           int humi = (int)(hum + 0.5f);
           if (!id(g_ui_force) &&
               co2i == last_co2i && tempi == last_tempi && humi == last_humi &&
-              stale == last_stale && sim == last_sim) {
+              sim == last_sim) {
             return;
           }
           id(g_ui_force) = false;
           last_co2i = co2i; last_tempi = tempi; last_humi = humi;
-          last_stale = stale; last_sim = sim;
+          last_sim = sim;
 
           // ---- 仪表页 ----
           char buf[24];
           snprintf(buf, sizeof(buf), "%.0f", co2);
           lv_label_set_text(id(co2_label), buf);
           lv_arc_set_value(id(co2_arc), (int16_t)co2);
-          lv_obj_set_style_arc_color(id(co2_arc), stale ? gray : c, LV_PART_INDICATOR);
-          lv_obj_set_style_text_color(id(co2_label),
-                                      lv_color_hex(stale ? 0x9AA5AA : 0xF5F8F9), 0);
+          lv_obj_set_style_arc_color(id(co2_arc), c, LV_PART_INDICATOR);
 
-          if (stale) {
-            lv_label_set_text(id(status_label), "数据超时");
-            lv_obj_set_style_text_color(id(status_label), lv_color_hex(0xE5C36C), 0);
-            lv_obj_set_style_bg_color(id(status_pill), lv_color_hex(0x3D3422), 0);
-            lv_obj_set_style_border_color(id(status_pill), lv_color_hex(0x67542B), 0);
-            lv_obj_set_width(id(status_pill), 140);
-          } else {
-            lv_label_set_text(id(status_label), level);
-            lv_obj_set_style_text_color(id(status_label), c, 0);
-            lv_obj_set_style_bg_color(id(status_pill), bg, 0);
-            lv_obj_set_style_border_color(id(status_pill), bd, 0);
-            // 徽标宽度按"字符数"算，不能按字节数——UTF-8 一个汉字占 3 字节，
-            // strlen 会把"清新"算成 6，徽标被撑到 102px 盖住圆环。
+          lv_label_set_text(id(status_label), level);
+          lv_obj_set_style_text_color(id(status_label), c, 0);
+          lv_obj_set_style_bg_color(id(status_pill), bg, 0);
+          lv_obj_set_style_border_color(id(status_pill), bd, 0);
+          // 徽标宽度按"字符数"算，不能按字节数——UTF-8 一个汉字占 3 字节，
+          // strlen 会把"清新"算成 6，徽标被撑到 102px 盖住圆环。
+          {
             int n = 0;
             for (const char *p = level; *p != '\0'; ++p) {
               if ((*p & 0xC0) != 0x80) n++;
@@ -993,71 +838,6 @@ script:
           lv_label_set_text(id(hum_label), buf);
 
           lv_obj_set_hidden(id(sim_badge), !sim);
-
-          // ---- 趋势页 ----
-          for (int i = 0; i < 16; i++) {
-            if (std::isnan(hist[i])) {
-              // 没有数据的时段：柱子直接隐藏，不能画成 0 或当前值
-              lv_obj_set_height(bars[i], 6);
-              lv_obj_set_style_bg_opa(bars[i], LV_OPA_TRANSP, 0);
-              continue;
-            }
-            int h = (int)((hist[i] - 400.0f) * 220.0f / 1400.0f);
-            if (h < 6)   h = 6;
-            if (h > 220) h = 220;
-            lv_obj_set_height(bars[i], h);
-            lv_color_t bc, bbg, bbd;
-            const char *bn;
-            level_of(hist[i], &bc, &bbg, &bbd, &bn);
-            lv_obj_set_style_bg_color(bars[i], stale ? gray : bc, 0);
-            lv_obj_set_style_bg_opa(bars[i], stale ? LV_OPA_30 : LV_OPA_COVER, 0);
-          }
-
-          // ---- 最高 / 平均 / 最低（只统计有数据的格子，少于 2 格不显示）----
-          {
-            float hmax = NAN, hmin = NAN, hsum = 0;
-            int n = 0;
-            for (int i = 0; i < 16; i++) {
-              if (std::isnan(hist[i])) continue;
-              if (n == 0) { hmax = hist[i]; hmin = hist[i]; }
-              if (hist[i] > hmax) hmax = hist[i];
-              if (hist[i] < hmin) hmin = hist[i];
-              hsum += hist[i];
-              n++;
-            }
-            if (n < 2) {
-              lv_label_set_text(id(stat_max), "--");
-              lv_label_set_text(id(stat_avg), "--");
-              lv_label_set_text(id(stat_min), "--");
-            } else {
-              snprintf(buf, sizeof(buf), "%.0f", hmax);
-              lv_label_set_text(id(stat_max), buf);
-              snprintf(buf, sizeof(buf), "%.0f", hsum / (float)n);
-              lv_label_set_text(id(stat_avg), buf);
-              snprintf(buf, sizeof(buf), "%.0f", hmin);
-              lv_label_set_text(id(stat_min), buf);
-            }
-          }
-
-          snprintf(buf, sizeof(buf), "%.0f", co2);
-          lv_label_set_text(id(trend_value), buf);
-          lv_obj_set_style_text_color(id(trend_value),
-                                      lv_color_hex(stale ? 0x9AA5AA : 0xF0F4F6), 0);
-
-          // ---- 右侧胶囊：超时 > 当前分级 ----
-          if (stale) {
-            lv_label_set_text(id(trend_state_label), "超时");
-            lv_obj_set_width(id(trend_state), 84);
-            lv_obj_set_style_text_color(id(trend_state_label), lv_color_hex(0xE5B957), 0);
-            lv_obj_set_style_bg_color(id(trend_state), lv_color_hex(0x3D3422), 0);
-            lv_obj_set_style_border_color(id(trend_state), lv_color_hex(0x67542B), 0);
-          } else {
-            lv_label_set_text(id(trend_state_label), level);
-            lv_obj_set_width(id(trend_state), 80);
-            lv_obj_set_style_text_color(id(trend_state_label), c, 0);
-            lv_obj_set_style_bg_color(id(trend_state), bg, 0);
-            lv_obj_set_style_border_color(id(trend_state), bd, 0);
-          }
 
   # 把持久化的设置同步到界面控件（开机 + 每次修改后调用）
   - id: sync_settings_ui
@@ -1203,8 +983,6 @@ sensor:
     co2:
       name: "CO2"
       id: co2_sensor
-      on_value:
-        - lambda: id(g_last_ok_ms) = millis();
     temperature:
       name: "Temperature"
       id: temp_sensor
@@ -1245,13 +1023,6 @@ sensor:
     update_interval: 600s
     filters:
       - multiply: 3.0216       # 1/3 分压 × 官方 0.992857 校准
-    # 每次采样一行，用来看分压系数对不对（万用表量电池端电压对一下）
-    on_value:
-      - logger.log:
-          level: INFO
-          # asleep=1 屏幕在睡、wifi=1 已连上；两个都是 0 时最费电
-          format: "bat %.2fV asleep=%d wifi=%d"
-          args: ["x", "id(g_asleep)", "id(wifi_comp)->is_connected()"]
 
 # ---------------- 字体 ----------------
 # 思源黑体（SIL OFL），只打包用到的字符。
@@ -1328,62 +1099,6 @@ lvgl:
       bg_opa: COVER
       scrollable: false
       widgets:
-        # ---- 顶部分段控件 216x72，两段各 104x64 ----
-        - obj:
-            width: 216
-            height: 72
-            radius: 22
-            bg_color: 0x111A20
-            bg_opa: COVER
-            border_width: 1
-            border_color: 0x24303A
-            pad_all: 4
-            scrollable: false
-            align: TOP_LEFT
-            x: 24
-            y: 16
-            widgets:
-              - obj:
-                  width: 104
-                  height: 64
-                  radius: 16
-                  bg_color: 0x24303A
-                  bg_opa: COVER
-                  border_width: 0
-                  pad_all: 0
-                  scrollable: false
-                  align: LEFT_MID
-                  on_click:
-                    - lambda: id(g_active_ms) = millis();
-                  widgets:
-                    - label:
-                        text: "仪表"
-                        text_font: cn22
-                        text_color: 0xFFFFFF
-                        align: CENTER
-              - obj:
-                  width: 104
-                  height: 64
-                  radius: 16
-                  bg_color: 0x111A20
-                  bg_opa: COVER
-                  border_width: 0
-                  pad_all: 0
-                  scrollable: false
-                  align: RIGHT_MID
-                  on_click:
-                    - lambda: id(g_active_ms) = millis();
-                    - lvgl.page.show:
-                        id: page_trend
-                    # 立刻重绘，不等 16ms 的刷新定时器（实测省 5~8ms）
-                    - lambda: lv_refr_now(NULL);
-                  widgets:
-                    - label:
-                        text: "趋势"
-                        text_font: cn22
-                        text_color: 0x9AA9B1
-                        align: CENTER
-
         # ---- 顶栏时钟 ----
         - label:
             id: clock_label
@@ -1523,259 +1238,7 @@ lvgl:
             x: -28
             y: -24
 
-    # ==================================================================
-    # 第 2 页：趋势
-    # ==================================================================
-    - id: page_trend
-      bg_color: 0x000000
-      bg_opa: COVER
-      scrollable: false
-      widgets:
-        # ---- 顶部分段控件（趋势态）----
-        - obj:
-            width: 216
-            height: 72
-            radius: 22
-            bg_color: 0x111A20
-            bg_opa: COVER
-            border_width: 1
-            border_color: 0x24303A
-            pad_all: 4
-            scrollable: false
-            align: TOP_LEFT
-            x: 24
-            y: 16
-            widgets:
-              - obj:
-                  width: 104
-                  height: 64
-                  radius: 16
-                  bg_color: 0x111A20
-                  bg_opa: COVER
-                  border_width: 0
-                  pad_all: 0
-                  scrollable: false
-                  align: LEFT_MID
-                  on_click:
-                    - lambda: id(g_active_ms) = millis();
-                    - lvgl.page.show:
-                        id: page_main
-                    # 立刻重绘，不等 16ms 的刷新定时器（实测省 5~8ms）
-                    - lambda: lv_refr_now(NULL);
-                  widgets:
-                    - label:
-                        text: "仪表"
-                        text_font: cn22
-                        text_color: 0x9AA9B1
-                        align: CENTER
-              - obj:
-                  width: 104
-                  height: 64
-                  radius: 16
-                  bg_color: 0x24303A
-                  bg_opa: COVER
-                  border_width: 0
-                  pad_all: 0
-                  scrollable: false
-                  align: RIGHT_MID
-                  on_click:
-                    - lambda: id(g_active_ms) = millis();
-                  widgets:
-                    - label:
-                        text: "趋势"
-                        text_font: cn22
-                        text_color: 0xFFFFFF
-                        align: CENTER
-
-        # ---- 顶栏时钟 ----
-        - label:
-            id: clock_label2
-            text: "--:--"
-            text_font: num36
-            text_color: 0xD8E1E5
-            align: TOP_RIGHT
-            x: -110
-            y: 30
-
-        # ---- 设置入口（趋势页也要能进）----
-        - obj:
-            width: 64
-            height: 64
-            radius: 20
-            bg_color: 0x111A20
-            bg_opa: COVER
-            border_width: 1
-            border_color: 0x263440
-            pad_all: 0
-            scrollable: false
-            align: TOP_RIGHT
-            x: -24
-            y: 16
-            on_click:
-              - lambda: id(g_active_ms) = millis();
-              - lvgl.widget.show: settings_overlay
-            widgets:
-              - obj: {width: 24, height: 3, radius: 2, bg_color: 0xC0CCD1, bg_opa: COVER, border_width: 0, pad_all: 0, align: CENTER, y: -9}
-              - obj: {width: 24, height: 3, radius: 2, bg_color: 0xC0CCD1, bg_opa: COVER, border_width: 0, pad_all: 0, align: CENTER, y: 0}
-              - obj: {width: 24, height: 3, radius: 2, bg_color: 0xC0CCD1, bg_opa: COVER, border_width: 0, pad_all: 0, align: CENTER, y: 9}
-
-        # ---- 当前值 ----
-        - label:
-            id: trend_value
-            text: "--"
-            text_font: num56
-            text_color: 0xF0F4F6
-            align: TOP_LEFT
-            x: 24
-            y: 100
-
-        - label:
-            text: "ppm"
-            text_font: cn22
-            text_color: 0xA4B2B9
-            align: TOP_LEFT
-            x: 160
-            y: 128
-
-        # ---- 右侧状态胶囊：超时 > 当前分级 ----
-        - obj:
-            id: trend_state
-            width: 160
-            height: 48
-            radius: 24
-            bg_color: 0x18382E
-            bg_opa: COVER
-            border_width: 1
-            border_color: 0x27513F
-            pad_all: 0
-            scrollable: false
-            align: TOP_RIGHT
-            x: -24
-            y: 108
-            widgets:
-              - label:
-                  id: trend_state_label
-                  text: "清新"
-                  text_font: cn28
-                  text_color: 0x37C98A
-                  align: CENTER
-
-        # ---- 柱状图卡片 432x300 ----
-        # 绘图区：x 56~424，基线 y=252，高度 220 对应 400~1800ppm
-        - obj:
-            width: 432
-            height: 300
-            bg_color: 0x0C1319
-            bg_opa: COVER
-            border_width: 1
-            border_color: 0x1E2A33
-            radius: 16
-            pad_all: 0
-            scrollable: false
-            align: TOP_MID
-            y: 192
-            widgets:
-              # 网格线 1600 / 1200 / 800
-              - obj: {width: 368, height: 1, bg_color: 0x2B3941, bg_opa: COVER, border_width: 0, radius: 0, pad_all: 0, align: TOP_LEFT, x: 56, y: 63}
-              - obj: {width: 368, height: 1, bg_color: 0x25343C, bg_opa: COVER, border_width: 0, radius: 0, pad_all: 0, align: TOP_LEFT, x: 56, y: 126}
-              - obj: {width: 368, height: 1, bg_color: 0x25343C, bg_opa: COVER, border_width: 0, radius: 0, pad_all: 0, align: TOP_LEFT, x: 56, y: 189}
-              # 基线
-              - obj: {width: 368, height: 2, bg_color: 0x2B3941, bg_opa: COVER, border_width: 0, radius: 0, pad_all: 0, align: TOP_LEFT, x: 56, y: 252}
-
-              # Y 轴刻度
-              - label: {text: "1600", text_font: cn22, text_color: 0x6E7C84, align: TOP_LEFT, x: 4, y: 49}
-              - label: {text: "1200", text_font: cn22, text_color: 0x6E7C84, align: TOP_LEFT, x: 4, y: 112}
-              - label: {text: "800",  text_font: cn22, text_color: 0x6E7C84, align: TOP_LEFT, x: 4, y: 175}
-
-              # 16 根柱子（间距 23px，宽 16px）
-              - obj: {id: bar0,  width: 16, height: 8, radius: 4, bg_color: 0x37C98A, bg_opa: COVER, border_width: 0, pad_all: 0, align: BOTTOM_LEFT, x: 58,  y: -48}
-              - obj: {id: bar1,  width: 16, height: 8, radius: 4, bg_color: 0x37C98A, bg_opa: COVER, border_width: 0, pad_all: 0, align: BOTTOM_LEFT, x: 81,  y: -48}
-              - obj: {id: bar2,  width: 16, height: 8, radius: 4, bg_color: 0x37C98A, bg_opa: COVER, border_width: 0, pad_all: 0, align: BOTTOM_LEFT, x: 104, y: -48}
-              - obj: {id: bar3,  width: 16, height: 8, radius: 4, bg_color: 0x37C98A, bg_opa: COVER, border_width: 0, pad_all: 0, align: BOTTOM_LEFT, x: 127, y: -48}
-              - obj: {id: bar4,  width: 16, height: 8, radius: 4, bg_color: 0x37C98A, bg_opa: COVER, border_width: 0, pad_all: 0, align: BOTTOM_LEFT, x: 150, y: -48}
-              - obj: {id: bar5,  width: 16, height: 8, radius: 4, bg_color: 0x37C98A, bg_opa: COVER, border_width: 0, pad_all: 0, align: BOTTOM_LEFT, x: 173, y: -48}
-              - obj: {id: bar6,  width: 16, height: 8, radius: 4, bg_color: 0x37C98A, bg_opa: COVER, border_width: 0, pad_all: 0, align: BOTTOM_LEFT, x: 196, y: -48}
-              - obj: {id: bar7,  width: 16, height: 8, radius: 4, bg_color: 0x37C98A, bg_opa: COVER, border_width: 0, pad_all: 0, align: BOTTOM_LEFT, x: 219, y: -48}
-              - obj: {id: bar8,  width: 16, height: 8, radius: 4, bg_color: 0x37C98A, bg_opa: COVER, border_width: 0, pad_all: 0, align: BOTTOM_LEFT, x: 242, y: -48}
-              - obj: {id: bar9,  width: 16, height: 8, radius: 4, bg_color: 0x37C98A, bg_opa: COVER, border_width: 0, pad_all: 0, align: BOTTOM_LEFT, x: 265, y: -48}
-              - obj: {id: bar10, width: 16, height: 8, radius: 4, bg_color: 0x37C98A, bg_opa: COVER, border_width: 0, pad_all: 0, align: BOTTOM_LEFT, x: 288, y: -48}
-              - obj: {id: bar11, width: 16, height: 8, radius: 4, bg_color: 0x37C98A, bg_opa: COVER, border_width: 0, pad_all: 0, align: BOTTOM_LEFT, x: 311, y: -48}
-              - obj: {id: bar12, width: 16, height: 8, radius: 4, bg_color: 0x37C98A, bg_opa: COVER, border_width: 0, pad_all: 0, align: BOTTOM_LEFT, x: 334, y: -48}
-              - obj: {id: bar13, width: 16, height: 8, radius: 4, bg_color: 0x37C98A, bg_opa: COVER, border_width: 0, pad_all: 0, align: BOTTOM_LEFT, x: 357, y: -48}
-              - obj: {id: bar14, width: 16, height: 8, radius: 4, bg_color: 0x37C98A, bg_opa: COVER, border_width: 0, pad_all: 0, align: BOTTOM_LEFT, x: 380, y: -48}
-              - obj: {id: bar15, width: 16, height: 8, radius: 4, bg_color: 0x37C98A, bg_opa: COVER, border_width: 0, pad_all: 0, align: BOTTOM_LEFT, x: 403, y: -48}
-
-              # X 轴标签
-              - label:
-                  id: axis_start
-                  text: "--:--"
-                  text_font: cn22
-                  text_color: 0xA1AFB6
-                  align: TOP_LEFT
-                  x: 56
-                  y: 262
-
-              - label:
-                  text: "现在"
-                  text_font: cn22
-                  text_color: 0xA1AFB6
-                  align: TOP_RIGHT
-                  x: -8
-                  y: 262
-
-        # ---- 底部统计：最高 / 平均 / 最低 ----
-        - obj:
-            width: 136
-            height: 88
-            radius: 16
-            bg_color: 0x0C1319
-            bg_opa: COVER
-            border_width: 1
-            border_color: 0x1E2A33
-            pad_all: 0
-            scrollable: false
-            align: TOP_LEFT
-            x: 24
-            y: 504
-            widgets:
-              - label: {text: "最高", text_font: cn22, text_color: 0x8A979E, align: TOP_MID, y: 10}
-              - label: {id: stat_max, text: "--", text_font: num24, text_color: 0xF0F4F6, align: BOTTOM_MID, y: -12}
-
-        - obj:
-            width: 136
-            height: 88
-            radius: 16
-            bg_color: 0x0C1319
-            bg_opa: COVER
-            border_width: 1
-            border_color: 0x1E2A33
-            pad_all: 0
-            scrollable: false
-            align: TOP_LEFT
-            x: 172
-            y: 504
-            widgets:
-              - label: {text: "平均", text_font: cn22, text_color: 0x8A979E, align: TOP_MID, y: 10}
-              - label: {id: stat_avg, text: "--", text_font: num24, text_color: 0xF0F4F6, align: BOTTOM_MID, y: -12}
-
-        - obj:
-            width: 136
-            height: 88
-            radius: 16
-            bg_color: 0x0C1319
-            bg_opa: COVER
-            border_width: 1
-            border_color: 0x1E2A33
-            pad_all: 0
-            scrollable: false
-            align: TOP_LEFT
-            x: 320
-            y: 504
-            widgets:
-              - label: {text: "最低", text_font: cn22, text_color: 0x8A979E, align: TOP_MID, y: 10}
-              - label: {id: stat_min, text: "--", text_font: num24, text_color: 0xF0F4F6, align: BOTTOM_MID, y: -12}
-
-  # 设置面板与弹窗放在 top_layer：不随页面切换消失，且始终盖在最上层。
+  # 设置面板与弹窗放在 top_layer，始终盖在最上层。
   # clickable: false 保证这层空容器不吃触摸事件（只有子控件可点）。
   top_layer:
     clickable: false
@@ -2229,100 +1692,4 @@ lvgl:
                             lv_label_set_text(id(cal_msg), buf);
                       widgets:
                         - label: {text: "确认校准", text_font: cn22, text_color: 0xECFCFF, align: CENTER}
-
-# ---------------- 数据刷新 ----------------
-
-interval:
-  # 每 10 分钟（与 SCD41 测量周期一致）做一次与读数无关的维护：
-  # 黑匣子心跳、SCD41 掉线诊断（传感器停更时它仍要跑）、临时耗电统计
-  - interval: 10min
-    then:
-      # 黑匣子心跳：把运行秒数写进 NVS（global 粒度 10 分钟），
-      # 重启后 g_uptime_mark 的值就是上次跑到的大致时刻（精度 ±10 分钟）
-      - lambda: |-
-          id(g_uptime_mark) = (uint32_t) (millis() / 1000);
-          ESP_LOGI("blackbox", "heartbeat uptime=%us hist=%s", (unsigned) id(g_uptime_mark), id(g_boot_log).c_str());
-      # ---- SCD41 掉线诊断（只记录，不干预）----
-      # 超时开始/恢复各记一条；掉线期间每次维护发一次只读查询
-      # GET_DATA_READY(0xE4B8)，记录 I2C 错误码和传感器返回的状态：
-      #   NACK          = 传感器不在总线上
-      #   ACK + 无数据  = 传感器在，但启动测量一直没成功
-      #   ACK + 有数据  = 传感器有数，是组件的读取路径失败
-      # 记录写入 NVS（g_stall_log），重启后开机打印，不依赖串口在场。
-      # 条目格式：S=读到过但超时开始 / N=开机至今从未读到（虚焊等）/
-      #           R=恢复 / P=探测时 W 写错码、R 读错码、X 状态字
-      - lambda: |-
-          int bat_mv = -1;
-          if (id(bat_v).has_state()) bat_mv = (int) (id(bat_v).state * 100.0f + 0.5f);
-          static bool silent_logged = false;
-          static int last_werr = -1, last_rerr = -1, last_raw = -1;
-          // 盲区修复：从未读到过（g_last_ok_ms==0）也纳入诊断，以开机 12 分钟为界
-          // （维护 10 分钟一次，最迟第二个 10 分钟点记下）。不能再看 sim——
-          // 虚焊时 sim 一直为真，旧条件会把诊断整体屏蔽。
-          bool sensor_seen = id(g_last_ok_ms) != 0;
-          bool sensor_silent = sensor_seen ? (millis() - id(g_last_ok_ms) > 720000UL)
-                                           : (millis() > 720000UL);
-          auto stall_append = [](const char *ent) {
-            std::string s = id(g_stall_log) + ent;
-            if (s.size() > 250) s = s.substr(s.find(';', s.size() - 250) + 1);
-            id(g_stall_log) = s;
-          };
-          if (sensor_silent && !silent_logged) {
-            silent_logged = true;
-            char ent[32];
-            if (sensor_seen) {
-              uint32_t age_s = (millis() - id(g_last_ok_ms)) / 1000;
-              ESP_LOGW("co2diag", "stale start after %us (bat %dmV, asleep=%d)",
-                       (unsigned) age_s, bat_mv, (int) id(g_asleep));
-              snprintf(ent, sizeof(ent), "S%u:%d:%d;", (unsigned) age_s, bat_mv, (int) id(g_asleep));
-            } else {
-              ESP_LOGW("co2diag", "no reading since boot (bat %dmV, asleep=%d)",
-                       bat_mv, (int) id(g_asleep));
-              snprintf(ent, sizeof(ent), "N%d:%d;", bat_mv, (int) id(g_asleep));
-            }
-            stall_append(ent);
-          } else if (!sensor_silent && silent_logged) {
-            silent_logged = false;
-            uint32_t age_s = sensor_seen ? (millis() - id(g_last_ok_ms)) / 1000 : 0;
-            ESP_LOGI("co2diag", "stale end, %.0fs", (double) age_s);
-            char ent[16];
-            snprintf(ent, sizeof(ent), "R%u;", (unsigned) age_s);
-            stall_append(ent);
-          }
-          if (sensor_silent) {
-            auto sens_crc8 = [](const uint8_t *d, size_t n) {
-              uint8_t c = 0xFF;
-              for (size_t i = 0; i < n; i++) {
-                c ^= d[i];
-                for (int b = 0; b < 8; b++)
-                  c = (c & 0x80) ? (uint8_t) ((c << 1) ^ 0x31) : (uint8_t) (c << 1);
-              }
-              return c;
-            };
-            uint8_t cmd[3] = {0xE4, 0xB8, 0};
-            cmd[2] = sens_crc8(cmd, 2);
-            uint8_t rsp[3] = {0xFF, 0xFF, 0xFF};
-            auto werr = id(i2c_bus)->write(0x62, cmd, 3);
-            auto rerr = id(i2c_bus)->read(0x62, rsp, 3);
-            uint16_t raw = ((uint16_t) rsp[0] << 8) | rsp[1];
-            uint32_t age_s = (millis() - id(g_last_ok_ms)) / 1000;
-            ESP_LOGW("co2diag", "probe: write=%d read=%d status=0x%04X",
-                     (int) werr, (int) rerr, raw);
-            char ent[48];
-            snprintf(ent, sizeof(ent), "P%u:%d:W%d:R%d:X%04X;",
-                     (unsigned) age_s, bat_mv, (int) werr, (int) rerr, raw);
-            // 只在探测结果变化时落 NVS：持续 NACK 的传感器不会把 254 字节刷满，
-            // 日志里留下的是"状态发生切换"的时刻（接触不良的间歇特征靠这个抓）
-            bool changed = (int) werr != last_werr || (int) rerr != last_rerr || (int) raw != last_raw;
-            last_werr = (int) werr;
-            last_rerr = (int) rerr;
-            last_raw = (int) raw;
-            if (changed) stall_append(ent);
-          }
-          if (!sensor_silent) {
-            last_werr = last_rerr = last_raw = -1;
-          }
-      # 临时诊断：每次维护把浅睡计数/占用中的电源锁/CPU 档位时间占比
-      # 记成一行日志（电池上没有串口，走日志流带回；定位完删除）
-      - lambda: pm_diag_report();
 
