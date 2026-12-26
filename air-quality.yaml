@@ -19,6 +19,8 @@
 esphome:
   name: air-quality
   friendly_name: Air Quality Monitor
+  includes:
+    - net_time_sync.h
   on_boot:
     - priority: -100
       then:
@@ -126,8 +128,9 @@ wifi:
   id: wifi_comp
   ssid: !secret wifi_ssid
   password: !secret wifi_password
-  # 平时射频不上电：开机若时间无效（无 RTC 电池）才开一次对时窗口（net_boot_sync）；
-  # 需要 OTA/对时 时在设置页手动开「联网维护」窗口（5 分钟，见 net_window）。
+  # 平时射频不上电：断电开机若时间无效（无 RTC 电池）先同步一次（net_boot_sync）；
+  # 之后每天定时开一次对时（net_daily_sync）；OTA/手动对时走设置页「联网维护」窗口
+  # （5 分钟，见 net_window）。
   # enable_on_boot: false → 首次 enable() 前 WiFi 驱动不分配 ~64KB 内部 RAM，
   # 这部分内存要留给 BLE（NimBLE 控制器初始化要 ~30KB 连续块）。
   enable_on_boot: false
@@ -137,15 +140,20 @@ wifi:
 
 # ---------------- 时间（顶栏时钟） ----------------
 # 没接 RTC 电池，断电后靠 SNTP；没同步到时间时显示 --:--。
-# SNTP 在 WiFi 连上的那一刻自动同步（WiFi 只在开机对时 / 联网维护窗口里开）。
+# WiFi 平时关闭，SNTP 不按默认 15 分钟轮询（只会周期叫醒芯片），改为
+# 开机/net_window/net_daily_sync 连上 WiFi 后显式触发同步。
 
 time:
   - platform: sntp
     id: sntp_time
     timezone: Asia/Shanghai
-    # 不做周期重同步：WiFi 平时关闭，冷启动/维护窗口连上时 SNTP 首次同步即可；
-    # 默认 15 分钟轮询会让定时器和 lwIP 的离线重试把芯片周期性叫醒
     update_interval: never
+
+# 每日 WiFi 对时：以上电/重启时刻为基准每 24 小时触发一次
+interval:
+  - interval: 24h
+    then:
+      - script.execute: net_daily_sync
 
 globals:
   - id: g_co2
@@ -154,6 +162,10 @@ globals:
   - id: g_net_win
     type: bool
     initial_value: 'false'
+  # 联网对时各阶段等待的截止时刻（millis）
+  - id: g_net_deadline
+    type: uint32_t
+    initial_value: '0'
   - id: g_temp
     type: float
   - id: g_hum
@@ -465,6 +477,7 @@ script:
             auto ips = id(wifi_comp)->wifi_sta_ip_addresses();
             ips[0].str_to(buf);
             ESP_LOGI("net", "window open, connected ip=%s", buf);
+            net_sntp_resync();
             lv_label_set_text(id(net_state), "已联网");
           } else {
             ESP_LOGW("net", "window open, not connected yet");
@@ -489,6 +502,7 @@ script:
                         auto ips = id(wifi_comp)->wifi_sta_ip_addresses();
                         ips[0].str_to(buf);
                         ESP_LOGI("net", "late connected ip=%s", buf);
+                        net_sntp_resync();
                         lv_label_set_text(id(net_state), "已联网");
                       }
       - lambda: |-
@@ -496,6 +510,58 @@ script:
           id(wifi_comp)->disable();
           lv_label_set_text(id(net_state), "已关闭");
           ESP_LOGI("net", "window timeout, wifi off");
+
+  # 每日对时：定时器触发时可能处于熄屏浅睡，等待连接/同步全部用 delay 轮询
+  # （走调度器，不依赖主循环节拍）；联网期间临时把主循环提到 100ms，
+  # 让 WiFi 组件的连接状态机正常推进，结束后恢复。
+  - id: net_daily_sync
+    mode: single
+    then:
+      - if:
+          condition:
+            lambda: "return id(g_net_win);"
+          then:
+            - script.stop: net_daily_sync
+      - lambda: |-
+          ESP_LOGI("net", "daily sync, open wifi");
+          id(miot_t3pro_comp)->set_net_busy(true);
+          id(wifi_comp)->enable();
+          id(g_net_deadline) = millis() + 20000;
+      - while:
+          condition:
+            lambda: "return !id(wifi_comp)->is_connected() && (int32_t)(id(g_net_deadline) - millis()) > 0;"
+          then:
+            - delay: 250ms
+      - if:
+          condition:
+            lambda: "return id(wifi_comp)->is_connected() && !id(g_net_win);"
+          then:
+            - lambda: |-
+                net_sntp_resync();
+                id(g_net_deadline) = millis() + 15000;
+            - while:
+                condition:
+                  lambda: "return !net_sntp_synced() && (int32_t)(id(g_net_deadline) - millis()) > 0;"
+                then:
+                  - delay: 250ms
+            - lambda: |-
+                auto t = id(sntp_time).now();
+                if (t.is_valid() && (int32_t)(id(g_net_deadline) - millis()) > 0) {
+                  ESP_LOGI("net", "daily sntp ok %04d-%02d-%02d %02d:%02d",
+                           t.year, t.month, t.day_of_month, t.hour, t.minute);
+                } else {
+                  ESP_LOGW("net", "daily sntp timeout");
+                }
+          else:
+            - lambda: |-
+                if (id(g_net_win)) {
+                  ESP_LOGI("net", "daily sync skipped, window active");
+                } else {
+                  ESP_LOGW("net", "daily sync wifi connect timeout");
+                }
+      - lambda: |-
+          id(miot_t3pro_comp)->set_net_busy(false);
+          if (!id(g_net_win)) id(wifi_comp)->disable();
 
   # 界面/数据刷新（原 1s interval）：
   #   - 亮屏时由 screen_wake 的 500ms 循环每 1s 调一次（界面时钟/数值/电量）
@@ -546,7 +612,7 @@ script:
 
           // ---- 电量采样 + 低电保护 ----
           // 必须放在熄屏早退之前：界面熄屏时不用刷新，但过放保护得一直跑
-          static int last_bat = -1, last_bat_mv = -1;
+          static int last_bat = -1;
           int bat = -1, bat_mv = -1;
           if (id(bat_v).has_state()) {
             float v = id(bat_v).state;
@@ -612,12 +678,11 @@ script:
 
           // ---- 电量标签：只在变化时动界面 ----
           // 换算和低电保护在上面（熄屏早退之前）已经算完，这里只负责画
-          if (bat != last_bat || bat_mv != last_bat_mv) {
+          if (bat != last_bat) {
             last_bat = bat;
-            last_bat_mv = bat_mv;
-            char bb[20];
+            char bb[8];
             if (bat < 0) snprintf(bb, sizeof(bb), "--");
-            else snprintf(bb, sizeof(bb), "%d%% %.2fV", bat, bat_mv / 100.0f);
+            else snprintf(bb, sizeof(bb), "%d%%", bat);
             lv_label_set_text(id(bat_label), bb);
             uint32_t bc = bat < 0     ? 0x78848A   // 没读数
                         : bat <= 10   ? 0xE5534B   // 红

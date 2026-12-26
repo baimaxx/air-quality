@@ -48,7 +48,9 @@ void MiotT3Pro::sync_loop_cadence_() {
     int mode = miot_t3pro_core_loop_mode();
     if (mode >= 2) {
       ms = LOOP_FAST_MS;
-    } else if (mode == 1) {
+    } else if (mode == 1 || this->net_busy_) {
+      // 熄屏每日对时用 100ms：WiFi 组件的连接状态机跑在组件 loop 阶段，
+      // 静默的 60s 节拍会把连网/事件处理拖到分钟级
       ms = LOOP_ADV_MS;
     }
   }

@@ -41,6 +41,12 @@ class MiotT3Pro : public esphome::Component {
     this->sync_loop_cadence_();
   }
 
+  /// 联网对时/维护期间临时把主循环节拍提到 100ms，让 WiFi 连接状态机正常推进
+  void set_net_busy(bool busy) {
+    this->net_busy_ = busy;
+    this->sync_loop_cadence_();
+  }
+
   /// 清掉绑定身份并重启（米家里删掉设备后重新添加前用）
   void factory_reset();
 
@@ -50,6 +56,7 @@ class MiotT3Pro : public esphome::Component {
   void sync_loop_cadence_();
 
   uint8_t battery_{90};
+  bool net_busy_{false};
 };
 
 }  // namespace miot_t3pro
