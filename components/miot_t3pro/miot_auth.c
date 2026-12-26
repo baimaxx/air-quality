@@ -7,6 +7,7 @@
  */
 #include "miot_auth.h"
 #include "miot_crypto.h"
+#include "miot_log.h"
 #include <string.h>
 #include <stdio.h>
 #include <stdarg.h>
@@ -21,7 +22,7 @@ static void alog(const miot_auth_t *a, const char *fmt, ...)
     va_start(ap, fmt);
     vsnprintf(buf, sizeof(buf), fmt, ap);
     va_end(ap);
-    printf("[miot-auth] %s\n", buf);
+    miot_t3pro_log(2, "miot-auth", "%s", buf);
 }
 
 /* ================= legacy PSK 的 HKDF 标签（setup=首绑 / login=重连） =================
@@ -388,7 +389,7 @@ static void psk_hex(const miot_auth_t *a, const char *tag, const uint8_t *d, siz
     p += (size_t)snprintf(line + p, sizeof(line) - p, "[psk] %s %uB:", tag, (unsigned)n);
     for (size_t i = 0; i < n && p + 4 < sizeof(line); i++)
         p += (size_t)snprintf(line + p, sizeof(line) - p, " %02X", d[i]);
-    printf("%s\n", line);
+    miot_t3pro_log(2, "miot-auth", "%s", line);
 }
 
 /* PSK 派生：ikm = ECDH 共享密钥。

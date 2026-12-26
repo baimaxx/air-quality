@@ -56,8 +56,8 @@ static void vlog(int level, const char *tag, const char *fmt, va_list ap)
     vsnprintf(buf, sizeof(buf), fmt, ap);
     if (s_log_fn) {
         s_log_fn(level, tag, buf);
-    } else {
-        /* 桥还没装（组件 setup 之前）：直接走 printf，SDK 的 alog 也是这条路 */
+    } else if (level <= 1) {
+        /* 桥还没装（组件 setup 之前）：只保留 warn/error，info 丢弃 */
         printf("[%s] %s\n", tag, buf);
     }
 }
