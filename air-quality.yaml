@@ -179,7 +179,7 @@ pm_hold:
     - script.execute: touch_check
 
 # ---------------- 米家 BLE：模拟米家智能温湿度计 3 Pro（MJWSD07MMC） ----------------
-# 读数由刷新脚本 tick 在 SCD41 出数时喂入（温/湿/CO₂，电量固定值）；绑定身份存 NVS 命名空间 t3pro
+# 读数由刷新脚本 tick 在 SCD41 出数时喂入（温/湿/CO₂/电量）；绑定身份存 NVS 命名空间 t3pro
 miot_t3pro:
   id: miot_t3pro_comp
   battery: 90
@@ -852,6 +852,9 @@ script:
             }
             bat = (int)(p + 0.5f);
             bat_mv = (int)(v * 100.0f + 0.5f);
+          }
+          if (bat >= 0) {
+            id(miot_t3pro_comp)->set_battery((uint8_t) bat);
           }
           if (bat_mv >= 0) {
             if (!id(g_lowbat) && bat_mv < 315) {

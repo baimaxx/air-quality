@@ -22,7 +22,11 @@ class MiotT3Pro : public esphome::Component {
   void loop() override;
   float get_setup_priority() const override { return esphome::setup_priority::LATE; }
 
-  void set_battery(uint8_t batt) { this->battery_ = batt; }
+  /// 喂给米家侧当前电量百分比（吸附电池电压换算），运行时由刷新脚本调用
+  void set_battery(uint8_t batt) {
+    this->battery_ = batt;
+    miot_t3pro_core_set_battery(batt);
+  }
 
   /// 喂给米家侧当前读数（温 ℃ / 湿 % / CO₂ ppm），由界面刷新脚本在读数更新时调用
   void set_readings(float temp_c, float hum_pct, float co2_ppm) {

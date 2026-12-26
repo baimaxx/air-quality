@@ -18,7 +18,7 @@ MiotT3Pro = miot_t3pro_ns.class_("MiotT3Pro", cg.Component)
 CONFIG_SCHEMA = cv.Schema(
     {
         cv.GenerateID(): cv.declare_id(MiotT3Pro),
-        # 设备插电使用，电量按固定值上报（米家设备页显示用）
+        # 电量读数在电池第一次采样前先用这个值占位，之后由刷新脚本按电压换算更新
         cv.Optional(CONF_BATTERY, default=90): cv.int_range(min=0, max=100),
     }
 ).extend(cv.COMPONENT_SCHEMA)

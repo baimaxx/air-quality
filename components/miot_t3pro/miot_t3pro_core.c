@@ -80,8 +80,8 @@ void miot_t3pro_log(int level, const char *tag, const char *fmt, ...)
 
 #define T3PRO_PID      0x9AB9    /* 米家智能温湿度计 3 Pro 国区 pdid 39609 */
 #define T3PRO_NAME     "MJWSD07MMC"
-#define ADV_PERIOD_MS  1500      /* 一轮 3 帧 ≈ 4.5s 走完；网关侧够密 */
-#define FRAME_SLOTS    3
+#define ADV_PERIOD_MS  1500      /* 一轮 4 帧 ≈ 6s 走完；网关侧够密 */
+#define FRAME_SLOTS    4         /* 温/湿/CO₂/电量各占一帧，每轮都能轮到 CO₂ 和电量 */
 /* 熄屏省电：平时静默，只在「传感器每轮读数更新后的连播窗口」里播（详见 adv_window_open）。
  * 没有单独的心跳广播：SCD41 每 10 分钟一轮读数就是天然的保活节拍。 */
 #define ADV_BURST_MS    20000    /* 读数更新后连播时长（网关无 ACK，连播十几帧收稳） */
@@ -100,7 +100,7 @@ static uint32_t s_fcnt;
 static bool     s_inited;
 
 static const char *const k_names[FRAME_SLOTS] = {
-    "temperature", "humidity", "co2/battery"
+    "temperature", "humidity", "co2", "battery"
 };
 
 static miot_auth_t   s_auth;
@@ -249,11 +249,13 @@ static int build_frame(int idx)
         /* 0x5C02 uint8 %（不是 3 mini 的 0x4C02） */
         n = miot_beacon_obj_u8(objs, MB_OBJ_HUM_U8_5C, v_hum);
         break;
+    case 2:
+        /* CO₂ 0x601D u16 ppm（8.1029），独立一帧，不再和电量挤同一槽 */
+        n = miot_beacon_obj_u16(objs, MB_OBJ_CO2_U16, v_co2);
+        break;
     default:
-        /* 第三槽在 CO₂ 与电量之间交替：四个对象一帧装不下，真机也是分帧发的。
-         * CO₂ 用 0x601D u16 ppm (8.1029)，电量用 0x100A u8 %。 */
-        if (s_fcnt % 2) n = miot_beacon_obj_u16(objs, MB_OBJ_CO2_U16, v_co2);
-        else            n = miot_beacon_obj_u8(objs, MB_OBJ_BATTERY, v_batt);
+        /* 电量 0x5003 u8 %（4.1003 按新系列公式 eid=0x4000|(siid<<10)|(piid-1000)） */
+        n = miot_beacon_obj_u8(objs, MB_OBJ_BATT_U8_50, v_batt);
         break;
     }
 
@@ -484,7 +486,9 @@ int miot_t3pro_core_loop_mode(void)
 
 void miot_t3pro_core_set_battery(uint8_t batt)
 {
+    if (batt == v_batt) return;
     v_batt = batt;
+    if (s_inited) t3pro_update((float) v_temp / 10.0f, v_hum, v_co2, v_batt);
 }
 
 void miot_t3pro_core_init(void)
