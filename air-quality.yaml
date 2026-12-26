@@ -147,11 +147,15 @@ time:
   - platform: sntp
     id: sntp_time
     timezone: Asia/Shanghai
-    update_interval: never
+    # 不能填 never：0xFFFFFFFF 会让 lwIP 收到回包后 sys_timeout 溢出断言崩溃。
+    # 用合法的长间隔（7 天，小于 lwIP 上限约 12.4 天），实际对时仍靠显式 restart()
+    update_interval: 7d
 
-# 每日 WiFi 对时：以上电/重启时刻为基准每 24 小时触发一次
+# 每日 WiFi 对时：延迟 24 小时再启动轮询，首次在启动约 24 小时后触发
+# （开机立即触发会与 net_boot_sync 撞车，冷启动对时只交给后者），之后每 24 小时一次
 interval:
   - interval: 24h
+    startup_delay: 24h
     then:
       - script.execute: net_daily_sync
 
