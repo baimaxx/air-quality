@@ -33,6 +33,7 @@ void MiotT3Pro::setup() {
 }
 
 void MiotT3Pro::loop() {
+  miot_t3pro_core_set_usb_connected(usb_serial_jtag_is_connected());
   miot_t3pro_core_poll();
   this->sync_loop_cadence_();
 }

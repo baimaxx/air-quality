@@ -89,6 +89,7 @@ void miot_t3pro_log(int level, const char *tag, const char *fmt, ...)
 #define NVS_NS         "t3pro"
 #define NVS_KEY_ID     "ident"
 #define NVS_KEY_FCNT   "fcnt"
+#define FCNT_BOOT_JUMP 20000u    /* 每次上电跳加，跨过网关已见的旧计数（防被当重放丢弃） */
 
 /* 读数：温度 0.1℃ / 湿度 % / CO₂ ppm / 电量 %。上电先用占位值，SCD41 出数后由 set_readings 覆盖 */
 static int16_t  v_temp = 250;
@@ -98,6 +99,7 @@ static uint8_t  v_batt = 90;
 
 static uint32_t s_fcnt;
 static bool     s_inited;
+static bool     s_synced;       /* NimBLE host 同步完成前不碰广播/属性 */
 
 static const char *const k_names[FRAME_SLOTS] = {
     "temperature", "humidity", "co2", "battery"
@@ -119,6 +121,7 @@ static uint32_t s_rx_base;      /* 登录时的 App spec 帧计数 */
 static uint8_t  s_f0_retry;     /* 已补发的 F0 次数 */
 static uint32_t s_last_adv;     /* 上一次广播帧轮换时刻 */
 static bool     s_screen_on = true;  /* 亮屏=持续广播；熄屏=只在每轮读数更新后连播 */
+static bool     s_usb_connected;     /* USB 连着按调试态处理：持续广播，方便米家联调 */
 static uint32_t s_burst_ms;     /* 最近一次（熄屏时）传感器周期喂数触发的连播起点 */
 
 static uint32_t now_ms(void) { return (uint32_t) (esp_timer_get_time() / 1000); }
@@ -170,17 +173,6 @@ static bool id_load(void *user, miot_auth_identity_t *id)
     return true;
 }
 
-/* frame_cnt 掉电不回跳（防重放），每 10 帧落一次盘 */
-static void fcnt_load(void)
-{
-    nvs_handle_t h;
-    if (nvs_open(NVS_NS, NVS_READONLY, &h) != ESP_OK) { s_fcnt = 1; return; }
-    uint32_t v = 0;
-    if (nvs_get_u32(h, NVS_KEY_FCNT, &v) != ESP_OK) v = 1;
-    nvs_close(h);
-    s_fcnt = v;
-}
-
 static void fcnt_save(void)
 {
     nvs_handle_t h;
@@ -188,6 +180,20 @@ static void fcnt_save(void)
     nvs_set_u32(h, NVS_KEY_FCNT, s_fcnt);
     nvs_commit(h);
     nvs_close(h);
+}
+
+/* frame_cnt 掉电不回跳（防重放），每 10 帧落一次盘；上电再跳加一段，
+ * 避免重启后从落盘值续发落在网关已见计数后面，被当重放整包丢弃 */
+static void fcnt_load(void)
+{
+    uint32_t v = 1;
+    nvs_handle_t h;
+    if (nvs_open(NVS_NS, NVS_READONLY, &h) == ESP_OK) {
+        if (nvs_get_u32(h, NVS_KEY_FCNT, &v) != ESP_OK) v = 1;
+        nvs_close(h);
+    }
+    s_fcnt = v + FCNT_BOOT_JUMP;
+    fcnt_save();
 }
 
 /* ---------------- 日志与随机数 ---------------- */
@@ -342,11 +348,11 @@ static void adv_refresh(void)
     adv_start();
 }
 
-/* 此刻是否该广播：亮屏、未绑定（待添加/附近设备要靠广播被发现）时一直播；
- * 熄屏后静默，只在传感器每轮读数喂进来后的连播窗口里播。 */
+/* 此刻是否该广播：亮屏、USB 连着（调试）、未绑定（待添加/附近设备要靠广播被发现）
+ * 时一直播；熄屏后静默，只在传感器每轮读数喂进来后的连播窗口里播。 */
 static bool adv_window_open(uint32_t t)
 {
-    if (s_screen_on || !s_auth.bound) return true;
+    if (s_screen_on || s_usb_connected || !s_auth.bound) return true;
     return s_burst_ms && t - s_burst_ms < ADV_BURST_MS;
 }
 
@@ -418,11 +424,14 @@ static void spec_report(void)
 /* ---------------- 启动 ---------------- */
 static void on_sync(void)
 {
-    t3log(2, "host synced, MAC %02X:%02X:%02X:%02X:%02X:%02X  bound=%d",
+    t3log(2, "host synced, MAC %02X:%02X:%02X:%02X:%02X:%02X  bound=%d fcnt=%lu",
              s_mac_air[5], s_mac_air[4], s_mac_air[3],
-             s_mac_air[2], s_mac_air[1], s_mac_air[0], s_auth.bound);
+             s_mac_air[2], s_mac_air[1], s_mac_air[0], s_auth.bound,
+             (unsigned long) s_fcnt);
 
+    s_synced = true;
     s_idx = 0;
+    s_last_adv = now_ms();
     build_frame(s_idx);
     adv_start();
     gatt_miot_dump_handles();
@@ -444,21 +453,34 @@ void miot_t3pro_core_set_readings(float temp_c, float hum_pct, float co2_ppm)
 {
     int16_t  nt = (int16_t) lroundf(temp_c * 10.0f);
     uint8_t  nh = (uint8_t) lroundf(fminf(fmaxf(hum_pct, 0.0f), 100.0f));
-    uint16_t nc = (uint16_t) lroundf(fminf(fmaxf(co2_ppm, 0.0f), 65535.0f));
+    /* 3 Pro spec 8.1029 量程 [400,5000] ppm，超范围云端拒收还可能把属性读口打坏 */
+    uint16_t nc = (uint16_t) lroundf(fminf(fmaxf(co2_ppm, 400.0f), 5000.0f));
     /* 熄屏时调用方只在传感器出数那一拍喂数（每 10 分钟一轮）：每次都开连播窗口，
      * 即使数值和上一轮相同也照播，网关/云端靠这 10 分钟一拍的广播保活 */
     if (!s_screen_on) {
         s_burst_ms = now_ms();
         if (s_burst_ms == 0) s_burst_ms = 1;
-        t3log(2, "sensor cycle (asleep) -> adv burst %us", (unsigned) (ADV_BURST_MS / 1000));
+        t3log(2, "sensor cycle (asleep) -> adv burst %us (%.1fC / %u%% / %uppm / batt %u%%)",
+                 (unsigned) (ADV_BURST_MS / 1000),
+                 (double) nt / 10.0, nh, nc, v_batt);
     }
     if (nt == v_temp && nh == v_hum && nc == v_co2) return;
     v_temp = nt;
     v_hum = nh;
     v_co2 = nc;
+    t3log(2, "readings %.1fC / %u%% / %uppm / batt %u%%",
+             (double) v_temp / 10.0, v_hum, v_co2, v_batt);
     /* spec GET 读的是 t3pro 属性表缓存（原先只在建广播帧时刷新，手机连着时
      * 读数变了 GET 会拿到旧值），读数一变就同步过去 */
     t3pro_update((float) v_temp / 10.0f, v_hum, v_co2, v_batt);
+}
+
+void miot_t3pro_core_set_usb_connected(bool on)
+{
+    if (on == s_usb_connected) return;
+    s_usb_connected = on;
+    t3log(2, "usb %s -> adv %s", on ? "connected" : "disconnected",
+             on ? "continuous (debug)" : "follows screen/burst policy");
 }
 
 void miot_t3pro_core_set_screen_on(bool on)
@@ -479,7 +501,7 @@ void miot_t3pro_core_set_screen_on(bool on)
  * 或未绑定待添加），0=静默（只剩定时任务）。由组件映射成 loop_interval。 */
 int miot_t3pro_core_loop_mode(void)
 {
-    if (s_screen_on || gatt_miot_is_connected()) return 2;
+    if (s_screen_on || s_usb_connected || gatt_miot_is_connected()) return 2;
     if (!s_auth.bound || adv_window_open(now_ms())) return 1;
     return 0;
 }
@@ -558,7 +580,7 @@ void miot_t3pro_core_init(void)
 
 void miot_t3pro_core_poll(void)
 {
-    if (!s_inited) return;
+    if (!s_inited || !s_synced) return;
 
     uint32_t t = now_ms();
     miot_auth_poll(&s_auth, t);

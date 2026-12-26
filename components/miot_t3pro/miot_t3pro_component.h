@@ -12,6 +12,7 @@ void miot_t3pro_core_set_screen_on(bool on);
 void miot_t3pro_core_set_battery(uint8_t batt);
 void miot_t3pro_core_factory_reset(void);
 void miot_t3pro_core_set_log(void (*fn)(int level, const char *tag, const char *msg));
+void miot_t3pro_core_set_usb_connected(bool on);
 void miot_t3pro_core_log_heap(const char *when);
 int miot_t3pro_core_loop_mode(void);
 }
